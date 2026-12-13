@@ -1,0 +1,157 @@
+# AetherWin
+
+[![Build iOS Unsigned IPA](https://github.com/s86419549-ui/AetherWin/actions/workflows/build-ios.yml/badge.svg)](https://github.com/s86419549-ui/AetherWin/actions/workflows/build-ios.yml)
+[![Release iOS IPA](https://github.com/s86419549-ui/AetherWin/actions/workflows/release-ios.yml/badge.svg)](https://github.com/s86419549-ui/AetherWin/actions/workflows/release-ios.yml)
+![Platform](https://img.shields.io/badge/Platform-iOS%2017.0%2B%20ARM64-blue)
+![Core](https://img.shields.io/badge/Core-C%2B%2B20%20%7C%20Unicorn%20v2%20%7C%20Metal-informational)
+
+**AetherWin** は、非脱獄・JIT 有効化済みの iOS デバイス上で **Windows 実行ファイル（PE32 32bit / PE32+ 64bit `.exe`）を OS ブートなしで直接高速実行する** ユーザー空間エミュレータです。
+
+> **開発・検証状況**: コアエンジン（M1〜M3）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` 3/3 スイート）にすべて合格しています。iOS アプリ層（M4）は GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
+
+---
+
+## 主な特徴
+
+- **PE32 (x86) / PE32+ (x86_64) 両対応**: PE ヘッダの `OptionalHeader.Magic` に応じて Unicorn Engine v2（`UC_MODE_32` / `UC_MODE_64`）を自動切り替えし、`.reloc` 再配置・IAT トランポリン解決・TEB/PEB 構築を実行。
+- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32` / `user32` / `gdi32` / `winmm` / `ucrtbase` / `d3d9` / `d3d8` / `dsound` / `dinput8` / `xinput1_4` を C++20 で直接実装。
+- **再入安全なトランポリン & コールバック制御**: ゲストの `WndProc` や `IDirectInput8::EnumDevices` コールバックを `uc_context_save` / `uc_context_restore` でレジスタ退避した上でネスト実行可能。
+- **Shift-JIS（CP932）組み込み変換 & ケースインセンシティブ VFS**: プラットフォーム非依存の CP932 ↔ UTF-16/UTF-8 変換テーブル（`core/src/cp932_table.inl`）と大文字小文字を区別しない仮想ファイルシステムを内蔵し、日本語ファイル名やパス区切りを正確に解決。
+- **Metal 固定機能パイプライン・AVAudioEngine・GameController 統合**:
+  - Direct3D 8/9 の FVF 頂点・テクスチャ形式変換を共通 `D3DDeviceState` で処理し、`MetalRenderBackend` へ転送。
+  - DirectSound リングバッファ（ラップアラウンド `Lock`/`Unlock` 対応）をソフトウェアリサンプリングし、`AVAudioSourceNode` で再生。
+  - `GCController`（`CoreHaptics` 振動対応）・`GCKeyboard`・`GCMouse`・3 モードのタッチ操作（STG 相対ドラッグ / 仮想ゲームパッド / 仮想トラックパッド）をゲーム別 JSON プロファイルで管理。
+
+---
+
+## 対応アーキテクチャ（PE32 / PE32+）
+
+| 項目 | PE32 (32bit Win32) | PE32+ (64bit Win64) |
+| :--- | :--- | :--- |
+| **Magic / Machine** | `0x010B` / `0x014C` (x86) | `0x020B` / `0x8664` (x86_64) |
+| **Unicorn モード** | `UC_ARCH_X86`, `UC_MODE_32` | `UC_ARCH_X86`, `UC_MODE_64` |
+| **メインスタック** | `0x00100000` – `0x002FFFFF` (2MB) | `0x00800000` – `0x00BFFFFF` (4MB) |
+| **TEB / PEB** | GDT + `FS` セレクタ (`0x7EFDD000`) | `UC_X86_REG_GS_BASE` (`0x00007FF0_00000000`) |
+| **HLE トランポリン** | `0x7F000000` – `0x7F0FFFFF` (1MB) | `0x00007FFF_00000000` – `0x00007FFF_000FFFFF` (1MB) |
+| **呼び出し規約** | `stdcall` / `cdecl` / `thiscall` | Win64 ABI (`RCX, RDX, R8, R9` + 32B shadow) |
+
+※ Unicorn の `uc_mem_map` 要件に従い、すべてのメモリマップは `MemoryManager` により `0x1000`（4KB）境界へ自動アラインされます。
+
+---
+
+## アーキテクチャ構成表
+
+依存方向は上位層 → 下位層への厳密な一方向とし、`core/` 内に `<windows.h>` / Objective-C / Metal / UIKit 依存を含めません。
+
+| レイヤー | 実装言語 | 依存先 | 主な役割 |
+| :--- | :--- | :--- | :--- |
+| **iOS UI / App 層** | Swift (SwiftUI) | ObjC++ Bridge (`AetherWinBridge.h`) | ゲームライブラリ、Metal 画面、コントローラ設定 UI、JIT 状態表示 |
+| **iOS ネイティブバックエンド層** | Objective-C++ / Metal | `core/include/aetherwin/backends.hpp` | `MetalRenderBackend`, `AVAudioBackend`, `IOSInputBackend` |
+| **Win32/Win64 HLE 層** | C++20 | CPU / Memory / VFS / Backends | OS API・CRT・32/64bit COM vtable・GDI/D3D/DirectSound/入力 |
+| **ローダー & 実行コア層** | C++20 | Unicorn Engine v2 | PE32/PE32+ ローダー、4KB 仮想メモリ、IAT フック、ABI ディスパッチ |
+| **CPU エミュレーション層** | C (Unicorn v2.1.1) | なし | x86 / x86_64 命令デコードおよび JIT 実行 |
+
+---
+
+## サブシステム対応表（Graphics / Audio / Input）
+
+### Graphics（GDI / Direct3D 8 & 9 → Metal）
+- **GDI DIB**: `CreateDIBSection` / `BitBlt` / `StretchDIBits` / `SetDIBitsToDevice` で BGRA → RGBA8888 変換し `IRenderBackend::PresentFramebuffer` へ転送。
+- **Direct3D 8 / 9 FFP**: `IDirect3D8` / `IDirect3DDevice8` および `IDirect3D9` / `IDirect3DDevice9` の正確な COM vtable を `D3DDeviceState` へ接続。
+  - 頂点シェーダ: `vs_2d_rhw`（仮想解像度から Metal NDC 変換、Y 反転）、`vs_3d_mvp`（World/View/Projection 行列・頂点フォグ）。
+  - フラグメントシェーダ: `fs_textured` / `fs_untextured`（`ALPHATESTENABLE` による `discard_fragment()` 対応）。
+  - ブレンドモード: `Opaque` / `AlphaBlend` / `Additive` / `Multiply` の 4 種 PSO キャッシュ。
+  - テクスチャ形式: `A8R8G8B8`, `X8R8G8B8`, `A4R4G4B4`, `A1R5G5B5`, `R5G6B5`, `R8G8B8` → `RGBA8888`。
+
+### Audio（DirectSound 8 → `AVAudioEngine`）
+- `DirectSoundCreate8` / `DirectSoundCreate`（名前・序数 `Ordinal_11` / `Ordinal_1` 両対応）。
+- `IDirectSoundBuffer::Lock` / `Unlock` のリングバッファラップアラウンド（2 ポインタ返却）に対応。
+- 8bit/16bit・モノラル/ステレオ・任意周波数を 44.1kHz 16bit ステレオへ線形補間リサンプリングし、`SetVolume` のミリベル（`-10000..0`）を `pow(10.0, vol / 2000.0)` でスケーリングしてミキシング。
+- iOS 実機では `AVAudioEngine` + `AVAudioSourceNode` でリアルタイムにサンプルをプル再生。
+
+### Input（4 系統 API → iOS 入力デバイス）
+
+| Windows HLE API | iOS ネイティブ入力ソース | 備考 |
+| :--- | :--- | :--- |
+| **`dinput8.dll`** (`DirectInput8Create`, `EnumDevices`, `GetDeviceState`) | `GCKeyboard`, `GCMouse`, `GCController`, 仮想入力 | キーボード 256B (`DIK_*`)・`DIMOUSESTATE`・`DIJOYSTATE` 対応 |
+| **`xinput1_4.dll`** (`XInputGetState`, `XInputSetState`, 序数インポート) | `GCController` (`extendedGamepad`) + `CoreHaptics` | `XInputSetState` を `CHHapticEngine` 振動へリアルタイム転送 |
+| **`winmm.dll`** (`joyGetNumDevs`, `joyGetDevCapsA/W`, `joyGetPosEx`) | `GCController` / 仮想ゲームパッド | レガシージョイスティック軸・POV・ボタン対応 |
+| **`user32.dll`** (`GetAsyncKeyState`, `GetKeyState`, `WM_KEYDOWN` 等) | `IInputBackend` 統合状態 | DirectInput・仮想キーと同期 |
+
+---
+
+## iOS サイドロード & JIT 有効化手順
+
+1. **未署名 IPA の取得**:
+   - [GitHub Releases](https://github.com/s86419549-ui/AetherWin/releases) から `AetherWin-<version>-unsigned.ipa`（および検証用 `SHA256SUMS.txt`）をダウンロードします。
+2. **サイドロード**:
+   - AltStore / SideStore / Sideloadly 等を用いてご自身の Apple ID で署名し、iOS 17.0 以降のデバイスへインストールします。
+3. **JIT 有効化（必須）**:
+   - 非脱獄 iOS 環境では、StikDebug / SideJIT 等の外部デバッガで `AetherWin` プロセスに JIT（`CS_DEBUGGED` フラグ）をアタッチしてからゲームを起動してください。
+   - アプリ上部バナーの `JIT Active (CS_DEBUGGED)`（緑）で有効化状態を確認できます。
+
+---
+
+## ローカルビルド & 自動テスト手順（Windows 11）
+
+Windows 11 環境では **Visual Studio MSVC (`cl.exe` x64 / x86) + CMake + Ninja** を使用してコアライブラリと実 `.exe` 自動テストを実行できます。
+
+### 1. テストフィクスチャ（実 `.exe`）のビルド
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
+```
+
+これにより `tests\bin\` に以下が生成されます：
+- `hello_cli_x86.exe` / `hello_cli_x64.exe`（M1: 整数・SSE2・CP932 ファイル I/O・`VirtualAlloc`/`HeapAlloc`・`ExitProcess(42)`）
+- `gdi_window_x86.exe`（M2: `RegisterClassExA`・`CreateWindowExA`・`WM_CREATE` 再入・`CreateDIBSection` + `BitBlt`・入力反映）
+- `mini_danmaku_d3d9_x86.exe`（M3: D3D9 スプライト描画・`AlphaBlend`/`Additive`・DirectSound 440Hz サイン波・DirectInput8 / XInput / `joyGetPosEx` / 振動）
+
+### 2. コア & テストランナーのビルド・実行
+
+Visual Studio の `vcvarsall.bat x64` 環境で実行します（CMake 4.x で Unicorn 2.1.1 を構成するため `-DCMAKE_POLICY_VERSION_MINIMUM=3.5` が必要です）：
+
+```cmd
+call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat" x64
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DAETHERWIN_BUILD_TESTS=ON
+cmake --build build --target test_runner -j
+build\tests\test_runner.exe --suite all
+ctest --test-dir build --output-on-failure
+```
+
+---
+
+## ディレクトリ構成
+
+```text
+AetherWin/
+├── GEMINI.md                       # 自律実行ルール・設計制約
+├── README.md                       # プロジェクト概要（本ファイル）
+├── CHANGELOG.md                    # バージョン変更履歴
+├── CMakeLists.txt                  # ルート CMake（Unicorn v2 + core + tests）
+├── docs/                           # 設計・HLE・描画/音声/入力・iOS・テスト・リリース仕様書
+├── core/
+│   ├── CMakeLists.txt
+│   ├── include/aetherwin/          # プラットフォーム独立の C++20 ヘッダ
+│   └── src/                        # CPU/メモリ/PE/VFS/CP932/Win32・DirectX HLE 実装
+├── tests/
+│   ├── CMakeLists.txt
+│   ├── build_fixtures.ps1          # 32bit/64bit 実 .exe フィクスチャビルドスクリプト
+│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c
+│   └── test_runner.cpp             # M1〜M3 Headless 自動検証スイート
+├── ios/
+│   ├── project.yml                 # XcodeGen 定義（iOS 17.0+ ARM64）
+│   └── AetherWinApp/               # SwiftUI Views, Utilities, ObjC++ Bridge, Metal/AVAudio/Input
+└── .github/
+    └── workflows/
+        ├── build-ios.yml           # PR / Push 時 iOS ARM64 未署名 IPA ビルド検証
+        └── release-ios.yml         # SemVer タグ / 手動トリガ時 GitHub Release 自動公開
+```
+
+---
+
+## 免責事項 / ライセンス
+
+- 本ソフトウェアは、ユーザー自身が正当に所有・保有する Windows 実行ファイルおよびゲームデータのみを実行する目的で設計されています。著作権で保護されたソフトウェアやゲームデータの複製・配布は行いません。
+- 実行対象ソフトウェアのライセンスおよび利用規約の遵守は、利用者自身の責任において行ってください。
+- CPU エミュレーション基盤として [Unicorn Engine v2](https://github.com/unicorn-engine/unicorn)（GPLv2）を利用しています。

@@ -18,6 +18,7 @@
 | **M2: Win32 GUI + GDI** | `docs/WIN32_HLE_SPEC.md`, `docs/TESTING_AND_CI_SPEC.md` | `user32`（`WndProc` 再入含む）, `gdi32`, `winmm`, `HeadlessRenderBackend`, `gdi_window` テスト |
 | **M3: D3D8/9 + Audio + Full Input** | `docs/GRAPHICS_AUDIO_INPUT_SPEC.md`, `docs/WIN32_HLE_SPEC.md`, `docs/TESTING_AND_CI_SPEC.md` | `com_bridge`, `d3d_common`, `d3d9`, `d3d8`, `dsound`, `dinput8`, `xinput`, `mini_danmaku_d3d9` テスト |
 | **M4: iOS App + Metal + CI** | `docs/IOS_UI_BUILD_SPEC.md`, `docs/GRAPHICS_AUDIO_INPUT_SPEC.md` | `MetalRenderBackend`, `Shaders.metal`, `AVAudioBackend`, `IOSInputBackend`, SwiftUI UI, `project.yml`, `build-ios.yml` |
+| **README・自動リリース基盤** | `docs/README_SPEC.md`, `docs/RELEASE_SPEC.md` | `README.md`, `CHANGELOG.md`, `.github/workflows/release-ios.yml`, SemVer タグ自動リリース |
 
 ## 3. 失敗を防ぐための絶対制約
 

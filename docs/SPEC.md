@@ -21,6 +21,8 @@
 | `docs/GRAPHICS_AUDIO_INPUT_SPEC.md` | 描画 / 音声 / 入力 | D3D8 & D3D9 FFP → Metal パイプライン、DirectSound → `AVAudioEngine` ミキサー、DirectInput8 / XInput / `winmm` → `GCController` / `GCKeyboard` / `GCMouse` / `CoreHaptics` / タッチ操作、プロファイル JSON |
 | `docs/IOS_UI_BUILD_SPEC.md` | iOS アプリ / CI/CD | SwiftUI 画面設計、ObjC++ ブリッジ境界、iOS 27 カスタムUI、Unicorn ARM64 クロスビルド、`project.yml`、`build-ios.yml` |
 | `docs/TESTING_AND_CI_SPEC.md` | テスト / 品質ゲート | Windows 11 ローカルビルド手順、32/64bit フィクスチャ `.exe`、Headless 検証アサーション、M1〜M4 完了基準、失敗時トラブルシューティング |
+| `docs/README_SPEC.md` | ドキュメント / README | `README.md`・`CHANGELOG.md` の必須構成、事実厳守ルール、対応表・導入手順の記載基準 |
+| `docs/RELEASE_SPEC.md` | 自動リリース CI/CD | SemVer タグ・手動トリガによる `release-ios.yml`、IPA + `SHA256SUMS.txt` 生成、GitHub Release 冪等公開 |
 
 ## 3. レイヤー構成と依存方向
 

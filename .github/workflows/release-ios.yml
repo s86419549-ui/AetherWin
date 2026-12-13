@@ -1,0 +1,192 @@
+name: Release iOS Unsigned IPA
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-ios:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: meta
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            RAW_VER="${{ github.ref_name }}"
+          else
+            RAW_VER="${{ inputs.version }}"
+          fi
+          if [[ "$RAW_VER" != v* ]]; then
+            RAW_VER="v${RAW_VER}"
+          fi
+          echo "version=${RAW_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build tools
+        run: |
+          brew install cmake ninja xcodegen
+
+      - name: Prepare Unicorn Engine v2.1.1 source
+        run: |
+          mkdir -p third_party
+          if [ ! -f third_party/unicorn/CMakeLists.txt ]; then
+            git clone --depth 1 --branch 2.1.1 https://github.com/unicorn-engine/unicorn.git third_party/unicorn || {
+              curl -L https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.1.tar.gz -o third_party/unicorn.tar.gz
+              tar -xzf third_party/unicorn.tar.gz -C third_party
+              rm -rf third_party/unicorn
+              mv third_party/unicorn-2.1.1 third_party/unicorn
+              rm -f third_party/unicorn.tar.gz
+            }
+          fi
+
+      - name: Build Unicorn Engine for iOS ARM64
+        run: |
+          cmake -S third_party/unicorn -B build_ios_unicorn -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DUNICORN_ARCH=x86 \
+            -DUNICORN_BUILD_TESTS=OFF \
+            -DUNICORN_INSTALL=OFF \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build_ios_unicorn -j
+          mkdir -p ios/build_deps/lib ios/build_deps/unicorn
+          cp build_ios_unicorn/libunicorn.a ios/build_deps/lib/libunicorn.a
+          cp -R third_party/unicorn/include ios/build_deps/unicorn/include
+
+      - name: Build aetherwin_core for iOS ARM64
+        run: |
+          cmake -S core -B build_ios_core -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAETHERWIN_UNICORN_INCLUDE_DIR="$(pwd)/ios/build_deps/unicorn/include" \
+            -DAETHERWIN_UNICORN_LIBRARY="$(pwd)/ios/build_deps/lib/libunicorn.a"
+          cmake --build build_ios_core -j
+          cp build_ios_core/libaetherwin_core.a ios/build_deps/lib/libaetherwin_core.a
+
+      - name: Generate Xcode project and build iOS app
+        run: |
+          cd ios
+          xcodegen generate
+          xcodebuild -project AetherWin.xcodeproj \
+            -scheme AetherWin \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Package unsigned IPA and SHA256SUMS
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          IPA_NAME="AetherWin-${VERSION}-unsigned.ipa"
+          mkdir -p dist/Payload
+          cp -R ios/build/Build/Products/Release-iphoneos/AetherWin.app dist/Payload/
+          cd dist
+          zip -r "${IPA_NAME}" Payload
+          rm -rf Payload
+          shasum -a 256 "${IPA_NAME}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes from CHANGELOG and commits
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          python3 - "$VERSION" << 'PYEOF'
+          import re
+          import subprocess
+          import sys
+
+          ver = sys.argv[1]
+          notes = []
+
+          try:
+              cl = open("CHANGELOG.md", "r", encoding="utf-8").read()
+              pat = re.compile(
+                  r"^##\s+\[?" + re.escape(ver) + r"\]?[^\n]*\n(.*?)(?=^##\s+|\Z)",
+                  re.M | re.S,
+              )
+              m = pat.search(cl)
+              if m and m.group(1).strip():
+                  notes.append(m.group(1).strip())
+          except FileNotFoundError:
+              pass
+
+          if not notes:
+              notes.append(f"Release {ver}")
+
+          prev_tag = ""
+          try:
+              prev_tag = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{ver}^"],
+                  stderr=subprocess.DEVNULL,
+                  text=True,
+              ).strip()
+          except Exception:
+              pass
+
+          log_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          try:
+              commits = subprocess.check_output(
+                  ["git", "log", log_range, "--no-merges", "--pretty=format:- %s (%h)", "-n", "30"],
+                  text=True,
+              ).strip()
+          except Exception:
+              commits = ""
+
+          if commits:
+              notes.append("\n### Commits\n" + commits)
+
+          notes.append(
+              "\n### Artifacts\n"
+              f"- `AetherWin-{ver}-unsigned.ipa` (iOS 17.0+ ARM64 未署名 IPA)\n"
+              "- `SHA256SUMS.txt` (SHA-256 チェックサム)\n"
+          )
+
+          with open("release_notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(notes) + "\n")
+          PYEOF
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          IPA_PATH="dist/AetherWin-${VERSION}-unsigned.ipa"
+          SUMS_PATH="dist/SHA256SUMS.txt"
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release edit "$VERSION" --title "AetherWin ${VERSION}" --notes-file release_notes.md
+            gh release upload "$VERSION" "$IPA_PATH" "$SUMS_PATH" --clobber
+          else
+            gh release create "$VERSION" "$IPA_PATH" "$SUMS_PATH" \
+              --title "AetherWin ${VERSION}" \
+              --notes-file release_notes.md
+          fi
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AetherWin-${{ steps.meta.outputs.version }}-release
+          path: |
+            dist/AetherWin-${{ steps.meta.outputs.version }}-unsigned.ipa
+            dist/SHA256SUMS.txt

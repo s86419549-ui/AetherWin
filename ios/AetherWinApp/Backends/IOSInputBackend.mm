@@ -113,8 +113,8 @@ IOSInputBackend::IOSInputBackend() : impl_(new Impl()) {
     if (GCKeyboard.coalescedKeyboard) {
         setupKeyboard(GCKeyboard.coalescedKeyboard);
     }
-    if (GCMouse.coalescedMouse) {
-        setupMouse(GCMouse.coalescedMouse);
+    if (GCMouse.current) {
+        setupMouse(GCMouse.current);
     }
 
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -149,8 +149,8 @@ void IOSInputBackend::Poll() {
     std::lock_guard<std::mutex> lock(mu_);
     ++poll_tick_;
 
-    if (GCMouse.coalescedMouse && GCMouse.coalescedMouse.mouseInput) {
-        GCMouseInput *mi = GCMouse.coalescedMouse.mouseInput;
+    if (GCMouse.current && GCMouse.current.mouseInput) {
+        GCMouseInput *mi = GCMouse.current.mouseInput;
         uint32_t btns = 0;
         if (mi.leftButton.isPressed) btns |= 1U;
         if (mi.rightButton && mi.rightButton.isPressed) btns |= 2U;
@@ -343,7 +343,7 @@ bool IOSInputBackend::IsPhysicalKeyboardConnected() {
 }
 
 bool IOSInputBackend::IsPhysicalMouseConnected() {
-    return GCMouse.coalescedMouse != nil;
+    return GCMouse.current != nil;
 }
 
 }  // namespace aetherwin

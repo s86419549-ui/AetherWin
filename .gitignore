@@ -3,6 +3,8 @@ ios/build/
 ios/build_deps/
 ios/*.xcodeproj/
 third_party/unicorn/
+tests/bin/
+dist/
 *.exe
 *.ipa
 .DS_Store
