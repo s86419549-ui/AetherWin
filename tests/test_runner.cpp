@@ -1,0 +1,347 @@
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "aetherwin/emulator.hpp"
+#include "aetherwin/headless_backends.hpp"
+#include "aetherwin/input_keys.hpp"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+namespace fs = std::filesystem;
+
+bool g_failed = false;
+
+void Check(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        g_failed = true;
+    } else {
+        std::cout << "[PASS] " << msg << "\n";
+    }
+}
+
+std::string NormalizeNewlines(std::string s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') {
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+#ifdef _WIN32
+bool RunNativeExeCapture(const fs::path& exe_path, const fs::path& work_dir,
+                         std::string& out_stdout, uint32_t& out_exit_code) {
+    fs::create_directories(work_dir);
+    fs::path local_exe = work_dir / exe_path.filename();
+    std::error_code ec;
+    fs::copy_file(exe_path, local_exe, fs::copy_options::overwrite_existing, ec);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE read_pipe = nullptr, write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        return false;
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = L"\"" + local_exe.wstring() + L"\"";
+    std::wstring cwd = work_dir.wstring();
+
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, cwd.c_str(), &si, &pi);
+    CloseHandle(write_pipe);
+    if (!ok) {
+        CloseHandle(read_pipe);
+        return false;
+    }
+
+    out_stdout.clear();
+    char buf[1024];
+    DWORD bytes_read = 0;
+    while (ReadFile(read_pipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+        out_stdout.append(buf, bytes_read);
+    }
+    CloseHandle(read_pipe);
+
+    WaitForSingleObject(pi.hProcess, 10000);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    out_exit_code = code;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+}
+#endif
+
+void RunM1CliTest(const fs::path& exe_src, const std::string& label) {
+    fs::path sandbox = fs::path(AETHERWIN_FIXTURES_BIN_DIR) / ("sandbox_" + label);
+    fs::path native_dir = fs::path(AETHERWIN_FIXTURES_BIN_DIR) / ("native_" + label);
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::remove_all(native_dir, ec);
+    fs::create_directories(sandbox, ec);
+
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    emu.SetConsoleOutputCallback([&](const std::string& s) {
+        console_out += s;
+    });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [" << label << "] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), label + " LoadExecutable (" + load_err + ")");
+    bool ok = emu.RunToExit();
+    Check(ok, label + " RunToExit");
+    Check(emu.ExitCode() == 42, label + " ExitCode == 42 (got " + std::to_string(emu.ExitCode()) + ")");
+
+    // Verify CP932 UTF-8 filename created in sandbox: "テスト_設定.dat"
+    std::u8string u8name = u8"テスト_設定.dat";
+    fs::path cp932_target = sandbox / fs::path(u8name);
+    Check(fs::exists(cp932_target), label + " CP932 UTF-8 file テスト_設定.dat exists");
+
+#ifdef _WIN32
+    std::string native_out;
+    uint32_t native_code = 0;
+    bool native_ok = RunNativeExeCapture(exe_src, native_dir, native_out, native_code);
+    Check(native_ok, label + " native execution succeeded");
+    Check(native_code == 42, label + " native exit code == 42");
+    std::string n_emu = NormalizeNewlines(console_out);
+    std::string n_nat = NormalizeNewlines(native_out);
+    Check(n_emu == n_nat, label + " console output matches native Windows exactly");
+    if (n_emu != n_nat) {
+        std::cerr << "--- Native ---\n" << n_nat << "\n--- AetherWin ---\n" << n_emu << "\n";
+    }
+#endif
+}
+
+void RunSuiteM1() {
+    std::cout << "=== Running Suite M1 ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    RunM1CliTest(bin_dir / "hello_cli_x86.exe", "m1_x86");
+    RunM1CliTest(bin_dir / "hello_cli_x64.exe", "m1_x64");
+}
+
+void RunSuiteM2() {
+    std::cout << "=== Running Suite M2 ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "gdi_window_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_m2";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    input.SetPollCallback([](uint32_t poll_idx, aetherwin::HeadlessInputBackend& inp) {
+        if (poll_idx == 2) {
+            inp.SetKey(aetherwin::dik::RIGHT, true);
+            aetherwin::MouseState ms{};
+            ms.x = 120;
+            ms.y = 140;
+            ms.buttons = 1;  // left click
+            inp.SetMouseState(ms);
+        } else if (poll_idx >= 3) {
+            inp.SetKey(aetherwin::dik::RIGHT, false);
+            aetherwin::MouseState ms{};
+            ms.x = 120;
+            ms.y = 140;
+            ms.buttons = 0;
+            inp.SetMouseState(ms);
+        }
+    });
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [m2] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "m2 LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "m2 RunToExit");
+    Check(emu.ExitCode() == 0, "m2 ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("GDI_DONE create=1 pos=(132,116)") != std::string::npos,
+          "m2 WndProc WM_CREATE + input movement verified (" + console_out + ")");
+
+    Check(render.FramebufferPresentCount() == 2,
+          "m2 FramebufferPresentCount == 2 (got " + std::to_string(render.FramebufferPresentCount()) + ")");
+
+    uint8_t px1[4] = {};
+    Check(render.GetHistoryFramebufferPixel(0, 100, 100, px1), "m2 frame 1 pixel (100,100) readable");
+    Check(px1[0] == 255 && px1[1] == 0 && px1[2] == 0 && px1[3] == 255,
+          "m2 frame 1 (100,100) is red RGBA(255,0,0,255)");
+
+    uint8_t px2_old[4] = {};
+    uint8_t px2_new[4] = {};
+    Check(render.GetHistoryFramebufferPixel(1, 100, 100, px2_old), "m2 frame 2 old pixel readable");
+    Check(render.GetHistoryFramebufferPixel(1, 132, 116, px2_new), "m2 frame 2 new pixel readable");
+    Check(px2_old[0] == 0 && px2_old[1] == 0 && px2_old[2] == 0,
+          "m2 frame 2 old pixel (100,100) cleared");
+    Check(px2_new[0] == 255 && px2_new[1] == 0 && px2_new[2] == 0 && px2_new[3] == 255,
+          "m2 frame 2 moved pixel (132,116) is red RGBA(255,0,0,255)");
+}
+
+void RunSuiteM3() {
+    std::cout << "=== Running Suite M3 ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "mini_danmaku_d3d9_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_m3";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    input.SetPollCallback([&render](uint32_t /*poll_idx*/, aetherwin::HeadlessInputBackend& inp) {
+        uint32_t frame = render.PresentCount();
+        if (frame >= 10 && frame <= 29) {
+            inp.SetKey(aetherwin::dik::RIGHT, true);
+            inp.SetKey(aetherwin::dik::Z, true);
+            aetherwin::GamepadState gp{};
+            gp.left_x = 0.85f;
+            gp.buttons = 0x1000U;  // XINPUT_GAMEPAD_A
+            inp.SetGamepadState(0, gp);
+        } else {
+            inp.SetKey(aetherwin::dik::RIGHT, false);
+            inp.SetKey(aetherwin::dik::Z, false);
+            aetherwin::GamepadState gp{};
+            inp.SetGamepadState(0, gp);
+        }
+    });
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [m3] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "m3 LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "m3 RunToExit");
+    Check(emu.ExitCode() == 0, "m3 ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+
+    Check(render.PresentCount() == 60,
+          "m3 EndFrameAndPresent count == 60 (got " + std::to_string(render.PresentCount()) + ")");
+    Check(render.TotalDrawCount() >= 120,
+          "m3 DrawPrimitiveUP count >= 120 (got " + std::to_string(render.TotalDrawCount()) + ")");
+
+    bool saw_alpha = false;
+    bool saw_additive = false;
+    float first_player_x = -1.0f;
+    float last_player_x = -1.0f;
+    for (const auto& cmd : render.DrawCommands()) {
+        if (cmd.blend_mode == aetherwin::BlendMode::AlphaBlend) {
+            saw_alpha = true;
+            if (!cmd.vertices.empty()) {
+                float cx = cmd.vertices[0].pos[0] + 16.0f;
+                if (first_player_x < 0.0f) first_player_x = cx;
+                last_player_x = cx;
+            }
+        }
+        if (cmd.blend_mode == aetherwin::BlendMode::Additive) {
+            saw_additive = true;
+        }
+    }
+    Check(saw_alpha, "m3 AlphaBlend draw commands recorded");
+    Check(saw_additive, "m3 Additive draw commands recorded");
+    Check(last_player_x > first_player_x + 70.0f,
+          "m3 player X moved during frames 10..29 (" + std::to_string(first_player_x) + " -> " + std::to_string(last_player_x) + ")");
+
+    Check(console_out.find("player_x=400.0") != std::string::npos &&
+          console_out.find("shots=20") != std::string::npos &&
+          console_out.find("xinput_btn=4096") != std::string::npos,
+          "m3 DirectInput + XInput + joyGetPosEx output verified (" + console_out + ")");
+
+    Check(audio.TotalSubmittedFrames() > 0 && audio.HasNonZeroSamples(),
+          "m3 DirectSound produced non-zero mixed PCM (" + std::to_string(audio.TotalSubmittedFrames()) + " frames)");
+
+    const auto& vibs = input.VibrationHistory();
+    Check(!vibs.empty(), "m3 XInputSetState vibration callback received");
+    if (!vibs.empty()) {
+        bool left_ok = std::fabs(vibs[0].left_motor - 0.5f) < 0.02f;
+        bool right_ok = std::fabs(vibs[0].right_motor - 0.25f) < 0.02f;
+        Check(left_ok && right_ok,
+              "m3 Vibration motors ~0.5 / ~0.25 (got " + std::to_string(vibs[0].left_motor) + ", " + std::to_string(vibs[0].right_motor) + ")");
+    }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    std::string suite = "all";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string(argv[i]) == "--suite") {
+            suite = argv[i + 1];
+        }
+    }
+
+    if (suite == "m1" || suite == "all") {
+        RunSuiteM1();
+    }
+    if (suite == "m2" || suite == "all") {
+        RunSuiteM2();
+    }
+    if (suite == "m3" || suite == "all") {
+        RunSuiteM3();
+    }
+
+    return g_failed ? 1 : 0;
+}

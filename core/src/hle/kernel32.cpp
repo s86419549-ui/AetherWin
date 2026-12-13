@@ -1,0 +1,1247 @@
+#include "aetherwin/hle/kernel32.hpp"
+
+#include <unicorn/unicorn.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "aetherwin/cp932.hpp"
+#include "aetherwin/emulator.hpp"
+
+namespace aetherwin::hle {
+
+namespace {
+
+constexpr uint32_t kInvalidHandleValue32 = 0xFFFFFFFFU;
+constexpr uint64_t kInvalidHandleValue64 = 0xFFFFFFFFFFFFFFFFULL;
+constexpr uint32_t kInvalidFileAttributes = 0xFFFFFFFFU;
+
+uint64_t InvalidHandle(const HleContext& ctx) {
+    return ctx.Is64Bit() ? kInvalidHandleValue64 : kInvalidHandleValue32;
+}
+
+struct OpenFileHandle {
+    std::fstream stream;
+    std::filesystem::path host_path;
+    bool writable = false;
+};
+
+struct FindHandleData {
+    std::vector<std::filesystem::directory_entry> entries;
+    size_t index = 0;
+};
+
+struct HeapObject {
+    uint32_t id = 0;
+};
+
+struct SyncEvent {
+    bool signaled = false;
+    bool manual_reset = false;
+};
+
+struct SyncMutex {
+    bool owned = false;
+};
+
+struct ThreadObj {
+    uint32_t tid = 1002;
+    uint32_t exit_code = 0;
+};
+
+struct Kernel32State {
+    uint64_t default_heap_handle = 0x00010001ULL;
+    uint64_t cmdline_a_addr = 0;
+    uint64_t cmdline_w_addr = 0;
+    uint64_t env_w_addr = 0;
+    uint64_t env_a_addr = 0;
+    uint32_t next_tid = 1002;
+};
+
+std::shared_ptr<Kernel32State> GetK32State(Emulator& emu) {
+    auto s = emu.GetStateObject<Kernel32State>("kernel32");
+    if (!s) {
+        s = std::make_shared<Kernel32State>();
+        emu.SetStateObject("kernel32", s);
+    }
+    return s;
+}
+
+uint32_t FileTimeLow(uint64_t ft) { return static_cast<uint32_t>(ft & 0xFFFFFFFFULL); }
+uint32_t FileTimeHigh(uint64_t ft) { return static_cast<uint32_t>(ft >> 32); }
+
+uint64_t CurrentFileTime100Ns(Emulator& emu) {
+    // 100ns intervals since Jan 1, 1601 + elapsed ms
+    constexpr uint64_t kBase2026 = 134100000000000000ULL;
+    return kBase2026 + emu.GetTickCount64() * 10000ULL;
+}
+
+void WriteSystemTime(MemoryManager& mem, uint64_t addr, uint64_t tick_ms) {
+    if (!addr) return;
+    uint64_t total_sec = tick_ms / 1000;
+    uint16_t ms = static_cast<uint16_t>(tick_ms % 1000);
+    uint16_t sec = static_cast<uint16_t>(total_sec % 60);
+    uint16_t min = static_cast<uint16_t>((total_sec / 60) % 60);
+    uint16_t hour = static_cast<uint16_t>((total_sec / 3600) % 24);
+    mem.WriteU16(addr + 0, 2026);
+    mem.WriteU16(addr + 2, 12);
+    mem.WriteU16(addr + 4, 0);
+    mem.WriteU16(addr + 6, 13);
+    mem.WriteU16(addr + 8, hour);
+    mem.WriteU16(addr + 10, min);
+    mem.WriteU16(addr + 12, sec);
+    mem.WriteU16(addr + 14, ms);
+}
+
+bool WildcardMatch(const std::string& pattern, const std::string& str) {
+    if (pattern == "*" || pattern == "*.*") {
+        return true;
+    }
+    size_t p = 0, s = 0, star = std::string::npos, match = 0;
+    while (s < str.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' ||
+            std::tolower(static_cast<unsigned char>(pattern[p])) ==
+            std::tolower(static_cast<unsigned char>(str[s])))) {
+            ++p;
+            ++s;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            match = s;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            s = ++match;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+std::string FsPathToUtf8(const std::filesystem::path& p) {
+    auto u8 = p.filename().u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+uint64_t OpenVirtualFile(Emulator& emu, const std::filesystem::path& host_path,
+                         uint32_t desired_access, uint32_t creation_disp) {
+    if (host_path.empty()) {
+        emu.SetLastError(3);  // ERROR_PATH_NOT_FOUND
+        return 0;
+    }
+
+    constexpr uint32_t kGenericWrite = 0x40000000U;
+    constexpr uint32_t kGenericAll = 0x10000000U;
+    bool want_write = (desired_access & (kGenericWrite | kGenericAll | 0x02U)) != 0;
+
+    std::error_code ec;
+    bool exists = std::filesystem::exists(host_path, ec);
+
+    // Creation dispositions:
+    // 1: CREATE_NEW, 2: CREATE_ALWAYS, 3: OPEN_EXISTING, 4: OPEN_ALWAYS, 5: TRUNCATE_EXISTING
+    std::ios::openmode mode = std::ios::binary | std::ios::in;
+    bool create_file = false;
+    bool truncate = false;
+
+    switch (creation_disp) {
+        case 1:  // CREATE_NEW
+            if (exists) {
+                emu.SetLastError(80);  // ERROR_FILE_EXISTS
+                return 0;
+            }
+            create_file = true;
+            truncate = true;
+            want_write = true;
+            break;
+        case 2:  // CREATE_ALWAYS
+            create_file = true;
+            truncate = true;
+            want_write = true;
+            break;
+        case 3:  // OPEN_EXISTING
+            if (!exists) {
+                emu.SetLastError(2);  // ERROR_FILE_NOT_FOUND
+                return 0;
+            }
+            break;
+        case 4:  // OPEN_ALWAYS
+            if (!exists) {
+                create_file = true;
+            }
+            break;
+        case 5:  // TRUNCATE_EXISTING
+            if (!exists) {
+                emu.SetLastError(2);
+                return 0;
+            }
+            truncate = true;
+            want_write = true;
+            break;
+        default:
+            emu.SetLastError(87);  // ERROR_INVALID_PARAMETER
+            return 0;
+    }
+
+    if (create_file) {
+        if (host_path.has_parent_path()) {
+            std::filesystem::create_directories(host_path.parent_path(), ec);
+        }
+        std::ofstream touch(host_path, std::ios::binary | std::ios::trunc);
+        if (!touch.is_open()) {
+            emu.SetLastError(5);  // ERROR_ACCESS_DENIED
+            return 0;
+        }
+        touch.close();
+        emu.Vfs().InvalidateCache();
+    } else if (truncate) {
+        std::ofstream trunc_out(host_path, std::ios::binary | std::ios::trunc);
+        if (!trunc_out.is_open()) {
+            emu.SetLastError(5);
+            return 0;
+        }
+        trunc_out.close();
+    }
+
+    if (want_write) {
+        mode |= std::ios::out;
+    }
+
+    auto fh = std::make_shared<OpenFileHandle>();
+    fh->host_path = host_path;
+    fh->writable = want_write;
+    fh->stream.open(host_path, mode);
+    if (!fh->stream.is_open()) {
+        emu.SetLastError(2);
+        return 0;
+    }
+    emu.SetLastError(0);
+    return emu.Handles().Allocate(HandleKind::File, fh);
+}
+
+void FillFindDataA(MemoryManager& mem, uint64_t addr, const std::filesystem::directory_entry& ent) {
+    mem.ZeroFill(addr, 320);
+    std::error_code ec;
+    bool is_dir = ent.is_directory(ec);
+    uint64_t size = is_dir ? 0 : ent.file_size(ec);
+    mem.WriteU32(addr + 0, is_dir ? 0x10U : 0x80U);
+    mem.WriteU32(addr + 28, static_cast<uint32_t>(size >> 32));
+    mem.WriteU32(addr + 32, static_cast<uint32_t>(size & 0xFFFFFFFFULL));
+    std::string cp932 = Utf8ToCp932(FsPathToUtf8(ent.path()));
+    if (cp932.size() > 259) cp932.resize(259);
+    mem.WriteCString(addr + 44, cp932);
+}
+
+void FillFindDataW(MemoryManager& mem, uint64_t addr, const std::filesystem::directory_entry& ent) {
+    mem.ZeroFill(addr, 592);
+    std::error_code ec;
+    bool is_dir = ent.is_directory(ec);
+    uint64_t size = is_dir ? 0 : ent.file_size(ec);
+    mem.WriteU32(addr + 0, is_dir ? 0x10U : 0x80U);
+    mem.WriteU32(addr + 28, static_cast<uint32_t>(size >> 32));
+    mem.WriteU32(addr + 32, static_cast<uint32_t>(size & 0xFFFFFFFFULL));
+    std::u16string u16 = Utf8ToUtf16(FsPathToUtf8(ent.path()));
+    if (u16.size() > 259) u16.resize(259);
+    mem.WriteWString(addr + 44, u16);
+}
+
+uint64_t BeginFind(Emulator& emu, const std::string& win32_utf8, bool& ok) {
+    ok = false;
+    std::filesystem::path resolved = emu.Vfs().ResolvePath(win32_utf8, false);
+    if (resolved.empty()) {
+        emu.SetLastError(2);
+        return 0;
+    }
+    std::filesystem::path dir = resolved.parent_path();
+    std::string pat = FsPathToUtf8(resolved);
+
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        emu.SetLastError(2);
+        return 0;
+    }
+    auto data = std::make_shared<FindHandleData>();
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (WildcardMatch(pat, FsPathToUtf8(entry.path()))) {
+            data->entries.push_back(entry);
+        }
+    }
+    if (data->entries.empty()) {
+        emu.SetLastError(2);
+        return 0;
+    }
+    ok = true;
+    emu.SetLastError(0);
+    return emu.Handles().Allocate(HandleKind::Find, data);
+}
+
+}  // namespace
+
+void RegisterKernel32(Emulator& emu) {
+    auto& d = emu.Dispatcher();
+
+    // --- Memory ---
+    d.Register("kernel32.dll", "VirtualAlloc", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint64_t lpAddr = ctx.Arg(0);
+        uint64_t size = ctx.Arg(1);
+        uint32_t flAllocType = static_cast<uint32_t>(ctx.Arg(2));
+        uint32_t flProtect = static_cast<uint32_t>(ctx.Arg(3));
+        if (size == 0) return 0;
+
+        uint32_t perms = UC_PROT_READ | UC_PROT_WRITE;
+        if ((flProtect & 0xF0U) != 0) perms |= UC_PROT_EXEC;
+
+        // MEM_COMMIT (0x1000) without MEM_RESERVE (0x2000) on already mapped address
+        if ((flAllocType & 0x2000U) == 0 && lpAddr != 0 && ctx.Memory().IsMapped(lpAddr, size)) {
+            return lpAddr;
+        }
+        uint64_t res = ctx.Memory().AllocateVirtual(lpAddr, size, perms, true);
+        if (!res) ctx.GetEmulator().SetLastError(8);
+        return res;
+    });
+
+    d.Register("kernel32.dll", "VirtualFree", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t addr = ctx.Arg(0);
+        uint32_t dwFreeType = static_cast<uint32_t>(ctx.Arg(2));
+        if (dwFreeType == 0x8000U) {  // MEM_RELEASE
+            return ctx.Memory().FreeVirtual(addr) ? 1 : 0;
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "VirtualProtect", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint64_t addr = ctx.Arg(0);
+        uint64_t size = ctx.Arg(1);
+        uint32_t new_prot = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t old_prot_ptr = ctx.Arg(3);
+        if (old_prot_ptr) ctx.Memory().WriteU32(old_prot_ptr, 0x04);
+        uint32_t perms = UC_PROT_READ | UC_PROT_WRITE;
+        if ((new_prot & 0xF0U) != 0) perms |= UC_PROT_EXEC;
+        return ctx.Memory().Protect(addr, size, perms) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "GetProcessHeap", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return GetK32State(ctx.GetEmulator())->default_heap_handle;
+    });
+
+    d.Register("kernel32.dll", "HeapCreate", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        auto h = std::make_shared<HeapObject>();
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Heap, h);
+    });
+
+    d.Register("kernel32.dll", "HeapDestroy", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().Handles().Close(ctx.Arg(0)) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "HeapAlloc", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(1));
+        uint64_t bytes = ctx.Arg(2);
+        bool zero = (flags & 0x08U) != 0;
+        return ctx.Memory().AllocateHeap(bytes, zero);
+    });
+
+    d.Register("kernel32.dll", "HeapReAlloc", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(1));
+        uint64_t mem_ptr = ctx.Arg(2);
+        uint64_t bytes = ctx.Arg(3);
+        bool zero = (flags & 0x08U) != 0;
+        return ctx.Memory().ReallocHeap(mem_ptr, bytes, zero);
+    });
+
+    d.Register("kernel32.dll", "HeapFree", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        return ctx.Memory().FreeHeap(ctx.Arg(2)) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "HeapSize", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t sz = ctx.Memory().HeapBlockSize(ctx.Arg(2));
+        return sz ? sz : static_cast<uint64_t>(-1);
+    });
+
+    d.Register("kernel32.dll", "GlobalAlloc", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t bytes = ctx.Arg(1);
+        return ctx.Memory().AllocateHeap(bytes, (flags & 0x40U) != 0);
+    });
+    d.Register("kernel32.dll", "GlobalLock", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t { return ctx.Arg(0); });
+    d.Register("kernel32.dll", "GlobalUnlock", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "GlobalFree", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.Memory().FreeHeap(ctx.Arg(0));
+        return 0;
+    });
+    d.Register("kernel32.dll", "LocalAlloc", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t bytes = ctx.Arg(1);
+        return ctx.Memory().AllocateHeap(bytes, (flags & 0x40U) != 0);
+    });
+    d.Register("kernel32.dll", "LocalFree", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.Memory().FreeHeap(ctx.Arg(0));
+        return 0;
+    });
+
+    // --- File I/O ---
+    d.Register("kernel32.dll", "GetStdHandle", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t n = static_cast<uint32_t>(ctx.Arg(0));
+        if (n == static_cast<uint32_t>(-10)) return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFF6ULL : kStdInPseudoHandle;
+        if (n == static_cast<uint32_t>(-11)) return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFF5ULL : kStdOutPseudoHandle;
+        if (n == static_cast<uint32_t>(-12)) return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFF4ULL : kStdErrPseudoHandle;
+        return InvalidHandle(ctx);
+    });
+
+    d.Register("kernel32.dll", "SetStdHandle", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+
+    d.Register("kernel32.dll", "GetFileType", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t h32 = static_cast<uint32_t>(ctx.Arg(0));
+        if (h32 == kStdInPseudoHandle || h32 == kStdOutPseudoHandle || h32 == kStdErrPseudoHandle) {
+            return 2;  // FILE_TYPE_CHAR
+        }
+        return 1;  // FILE_TYPE_DISK
+    });
+
+    d.Register("kernel32.dll", "CreateFileA", CallingConv::Stdcall, 7, [](HleContext& ctx) -> uint64_t {
+        std::string cp932 = ctx.Memory().ReadCString(ctx.Arg(0));
+        uint32_t access = static_cast<uint32_t>(ctx.Arg(1));
+        uint32_t disp = static_cast<uint32_t>(ctx.Arg(4));
+        bool for_create = (disp == 1 || disp == 2 || disp == 4);
+        auto host_path = ctx.GetEmulator().Vfs().ResolveCp932Path(cp932, for_create);
+        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp);
+        return h ? h : InvalidHandle(ctx);
+    });
+
+    d.Register("kernel32.dll", "CreateFileW", CallingConv::Stdcall, 7, [](HleContext& ctx) -> uint64_t {
+        std::string utf8 = Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0)));
+        uint32_t access = static_cast<uint32_t>(ctx.Arg(1));
+        uint32_t disp = static_cast<uint32_t>(ctx.Arg(4));
+        bool for_create = (disp == 1 || disp == 2 || disp == 4);
+        auto host_path = ctx.GetEmulator().Vfs().ResolvePath(utf8, for_create);
+        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp);
+        return h ? h : InvalidHandle(ctx);
+    });
+
+    d.Register("kernel32.dll", "ReadFile", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t h = ctx.Arg(0);
+        uint64_t buf = ctx.Arg(1);
+        uint32_t to_read = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t read_ptr = ctx.Arg(3);
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(h, HandleKind::File);
+        if (!fh) {
+            if (read_ptr) ctx.Memory().WriteU32(read_ptr, 0);
+            ctx.GetEmulator().SetLastError(6);
+            return 0;
+        }
+        fh->stream.clear();
+        std::vector<char> tmp(to_read);
+        fh->stream.read(tmp.data(), to_read);
+        uint32_t actual = static_cast<uint32_t>(fh->stream.gcount());
+        if (actual > 0) {
+            ctx.Memory().WriteBytes(buf, tmp.data(), actual);
+        }
+        if (read_ptr) ctx.Memory().WriteU32(read_ptr, actual);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "WriteFile", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t h = ctx.Arg(0);
+        uint64_t buf = ctx.Arg(1);
+        uint32_t to_write = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t written_ptr = ctx.Arg(3);
+
+        uint32_t h32 = static_cast<uint32_t>(h);
+        if (h32 == static_cast<uint32_t>(kStdOutPseudoHandle) || h32 == static_cast<uint32_t>(kStdErrPseudoHandle)) {
+            std::string raw(to_write, '\0');
+            if (to_write > 0) {
+                ctx.Memory().ReadBytes(buf, raw.data(), to_write);
+            }
+            ctx.GetEmulator().EmitConsoleOutput(raw);
+            if (written_ptr) ctx.Memory().WriteU32(written_ptr, to_write);
+            return 1;
+        }
+
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(h, HandleKind::File);
+        if (!fh || !fh->writable) {
+            if (written_ptr) ctx.Memory().WriteU32(written_ptr, 0);
+            ctx.GetEmulator().SetLastError(6);
+            return 0;
+        }
+        std::vector<char> tmp(to_write);
+        if (to_write > 0) {
+            ctx.Memory().ReadBytes(buf, tmp.data(), to_write);
+            fh->stream.clear();
+            fh->stream.write(tmp.data(), to_write);
+            fh->stream.flush();
+        }
+        if (written_ptr) ctx.Memory().WriteU32(written_ptr, to_write);
+        return fh->stream.good() ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "SetFilePointer", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(ctx.Arg(0), HandleKind::File);
+        if (!fh) return static_cast<uint32_t>(-1);
+        int32_t dist_lo = ctx.ArgI32(1);
+        uint64_t dist_hi_ptr = ctx.Arg(2);
+        uint32_t method = static_cast<uint32_t>(ctx.Arg(3));
+        int64_t dist = dist_lo;
+        if (dist_hi_ptr) {
+            int32_t hi = static_cast<int32_t>(ctx.Memory().ReadU32(dist_hi_ptr));
+            dist = (static_cast<int64_t>(hi) << 32) | static_cast<uint32_t>(dist_lo);
+        }
+        std::ios::seekdir dir = std::ios::beg;
+        if (method == 1) dir = std::ios::cur;
+        else if (method == 2) dir = std::ios::end;
+
+        fh->stream.clear();
+        fh->stream.seekg(dist, dir);
+        fh->stream.seekp(dist, dir);
+        auto pos = static_cast<uint64_t>(fh->stream.tellg());
+        if (dist_hi_ptr) ctx.Memory().WriteU32(dist_hi_ptr, static_cast<uint32_t>(pos >> 32));
+        return static_cast<uint32_t>(pos & 0xFFFFFFFFULL);
+    });
+
+    d.Register("kernel32.dll", "SetFilePointerEx", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(ctx.Arg(0), HandleKind::File);
+        if (!fh) return 0;
+        int64_t dist = 0;
+        uint64_t new_ptr = 0;
+        uint32_t method = 0;
+        if (ctx.Is64Bit()) {
+            dist = ctx.ArgI64(1);
+            new_ptr = ctx.Arg(2);
+            method = static_cast<uint32_t>(ctx.Arg(3));
+        } else {
+            uint64_t lo = ctx.Arg(1);
+            uint64_t hi = ctx.Arg(2);
+            dist = static_cast<int64_t>((hi << 32) | lo);
+            new_ptr = ctx.Arg(3);
+            method = static_cast<uint32_t>(ctx.Arg(4));
+        }
+        std::ios::seekdir dir = std::ios::beg;
+        if (method == 1) dir = std::ios::cur;
+        else if (method == 2) dir = std::ios::end;
+        fh->stream.clear();
+        fh->stream.seekg(dist, dir);
+        fh->stream.seekp(dist, dir);
+        uint64_t pos = static_cast<uint64_t>(fh->stream.tellg());
+        if (new_ptr) ctx.Memory().WriteU64(new_ptr, pos);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "GetFileSize", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(ctx.Arg(0), HandleKind::File);
+        if (!fh) return static_cast<uint32_t>(-1);
+        std::error_code ec;
+        uint64_t sz = std::filesystem::file_size(fh->host_path, ec);
+        if (ec) return static_cast<uint32_t>(-1);
+        uint64_t hi_ptr = ctx.Arg(1);
+        if (hi_ptr) ctx.Memory().WriteU32(hi_ptr, static_cast<uint32_t>(sz >> 32));
+        return static_cast<uint32_t>(sz & 0xFFFFFFFFULL);
+    });
+
+    d.Register("kernel32.dll", "GetFileSizeEx", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(ctx.Arg(0), HandleKind::File);
+        if (!fh) return 0;
+        std::error_code ec;
+        uint64_t sz = std::filesystem::file_size(fh->host_path, ec);
+        if (ec) return 0;
+        uint64_t out_ptr = ctx.Arg(1);
+        if (out_ptr) ctx.Memory().WriteU64(out_ptr, sz);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "GetFileAttributesA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolveCp932Path(ctx.Memory().ReadCString(ctx.Arg(0)));
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::exists(path, ec)) {
+            ctx.GetEmulator().SetLastError(2);
+            return kInvalidFileAttributes;
+        }
+        return std::filesystem::is_directory(path, ec) ? 0x10U : 0x80U;
+    });
+
+    d.Register("kernel32.dll", "GetFileAttributesW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolvePath(Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))));
+        std::error_code ec;
+        if (path.empty() || !std::filesystem::exists(path, ec)) {
+            ctx.GetEmulator().SetLastError(2);
+            return kInvalidFileAttributes;
+        }
+        return std::filesystem::is_directory(path, ec) ? 0x10U : 0x80U;
+    });
+
+    d.Register("kernel32.dll", "FlushFileBuffers", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto fh = ctx.GetEmulator().Handles().Get<OpenFileHandle>(ctx.Arg(0), HandleKind::File);
+        if (fh) fh->stream.flush();
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "DeleteFileA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolveCp932Path(ctx.Memory().ReadCString(ctx.Arg(0)));
+        std::error_code ec;
+        bool ok = !path.empty() && std::filesystem::remove(path, ec);
+        if (ok) ctx.GetEmulator().Vfs().InvalidateCache();
+        return ok ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "DeleteFileW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolvePath(Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))));
+        std::error_code ec;
+        bool ok = !path.empty() && std::filesystem::remove(path, ec);
+        if (ok) ctx.GetEmulator().Vfs().InvalidateCache();
+        return ok ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "CreateDirectoryA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolveCp932Path(ctx.Memory().ReadCString(ctx.Arg(0)), true);
+        std::error_code ec;
+        bool ok = !path.empty() && std::filesystem::create_directories(path, ec);
+        if (ok) ctx.GetEmulator().Vfs().InvalidateCache();
+        return ok ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "CreateDirectoryW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto path = ctx.GetEmulator().Vfs().ResolvePath(Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))), true);
+        std::error_code ec;
+        bool ok = !path.empty() && std::filesystem::create_directories(path, ec);
+        if (ok) ctx.GetEmulator().Vfs().InvalidateCache();
+        return ok ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "FindFirstFileA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        std::string utf8 = Cp932ToUtf8(ctx.Memory().ReadCString(ctx.Arg(0)));
+        bool ok = false;
+        uint64_t h = BeginFind(ctx.GetEmulator(), utf8, ok);
+        if (!ok) return InvalidHandle(ctx);
+        auto data = ctx.GetEmulator().Handles().Get<FindHandleData>(h, HandleKind::Find);
+        FillFindDataA(ctx.Memory(), ctx.Arg(1), data->entries[0]);
+        data->index = 1;
+        return h;
+    });
+
+    d.Register("kernel32.dll", "FindFirstFileW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        std::string utf8 = Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0)));
+        bool ok = false;
+        uint64_t h = BeginFind(ctx.GetEmulator(), utf8, ok);
+        if (!ok) return InvalidHandle(ctx);
+        auto data = ctx.GetEmulator().Handles().Get<FindHandleData>(h, HandleKind::Find);
+        FillFindDataW(ctx.Memory(), ctx.Arg(1), data->entries[0]);
+        data->index = 1;
+        return h;
+    });
+
+    d.Register("kernel32.dll", "FindNextFileA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto data = ctx.GetEmulator().Handles().Get<FindHandleData>(ctx.Arg(0), HandleKind::Find);
+        if (!data || data->index >= data->entries.size()) {
+            ctx.GetEmulator().SetLastError(18);  // ERROR_NO_MORE_FILES
+            return 0;
+        }
+        FillFindDataA(ctx.Memory(), ctx.Arg(1), data->entries[data->index++]);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "FindNextFileW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto data = ctx.GetEmulator().Handles().Get<FindHandleData>(ctx.Arg(0), HandleKind::Find);
+        if (!data || data->index >= data->entries.size()) {
+            ctx.GetEmulator().SetLastError(18);
+            return 0;
+        }
+        FillFindDataW(ctx.Memory(), ctx.Arg(1), data->entries[data->index++]);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "FindClose", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().Handles().Close(ctx.Arg(0)) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "CloseHandle", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t h = ctx.Arg(0);
+        if (h == kInvalidHandleValue32 || h == kInvalidHandleValue64) return 0;
+        return ctx.GetEmulator().Handles().Close(h) ? 1 : 1;
+    });
+
+    d.Register("kernel32.dll", "GetCurrentDirectoryA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t buf_len = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t buf_addr = ctx.Arg(1);
+        std::string cp932 = Utf8ToCp932(ctx.GetEmulator().Vfs().GetCurrentDirectoryWin32());
+        if (buf_addr && buf_len > cp932.size()) {
+            ctx.Memory().WriteCString(buf_addr, cp932);
+            return cp932.size();
+        }
+        return cp932.size() + 1;
+    });
+
+    d.Register("kernel32.dll", "GetCurrentDirectoryW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t buf_len = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t buf_addr = ctx.Arg(1);
+        std::u16string u16 = Utf8ToUtf16(ctx.GetEmulator().Vfs().GetCurrentDirectoryWin32());
+        if (buf_addr && buf_len > u16.size()) {
+            ctx.Memory().WriteWString(buf_addr, u16);
+            return u16.size();
+        }
+        return u16.size() + 1;
+    });
+
+    d.Register("kernel32.dll", "SetCurrentDirectoryA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        std::string utf8 = Cp932ToUtf8(ctx.Memory().ReadCString(ctx.Arg(0)));
+        return ctx.GetEmulator().Vfs().SetCurrentDirectoryWin32(utf8) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "SetCurrentDirectoryW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        std::string utf8 = Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0)));
+        return ctx.GetEmulator().Vfs().SetCurrentDirectoryWin32(utf8) ? 1 : 0;
+    });
+
+    // --- Time ---
+    d.Register("kernel32.dll", "GetTickCount", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return static_cast<uint32_t>(ctx.GetEmulator().GetTickCount64() & 0xFFFFFFFFULL);
+    });
+
+    d.Register("kernel32.dll", "GetTickCount64", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().GetTickCount64();
+    });
+
+    d.Register("kernel32.dll", "QueryPerformanceFrequency", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        if (ptr) ctx.Memory().WriteU64(ptr, 10000000ULL);  // 10 MHz
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "QueryPerformanceCounter", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        if (ptr) ctx.Memory().WriteU64(ptr, ctx.GetEmulator().GetQpcCounter());
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "Sleep", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t ms = static_cast<uint32_t>(ctx.Arg(0));
+        ctx.GetEmulator().AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
+        ctx.GetEmulator().NotifyFrameBoundary();
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetLocalTime", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        WriteSystemTime(ctx.Memory(), ctx.Arg(0), ctx.GetEmulator().GetTickCount64());
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetSystemTime", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        WriteSystemTime(ctx.Memory(), ctx.Arg(0), ctx.GetEmulator().GetTickCount64());
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetSystemTimeAsFileTime", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        if (ptr) {
+            uint64_t ft = CurrentFileTime100Ns(ctx.GetEmulator());
+            ctx.Memory().WriteU32(ptr + 0, FileTimeLow(ft));
+            ctx.Memory().WriteU32(ptr + 4, FileTimeHigh(ft));
+        }
+        return 0;
+    });
+
+    // --- Process / DLL ---
+    d.Register("kernel32.dll", "GetModuleHandleA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t name_ptr = ctx.Arg(0);
+        if (name_ptr == 0) return ctx.GetEmulator().ImageBase();
+        return 0x70000000ULL;
+    });
+
+    d.Register("kernel32.dll", "GetModuleHandleW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t name_ptr = ctx.Arg(0);
+        if (name_ptr == 0) return ctx.GetEmulator().ImageBase();
+        return 0x70000000ULL;
+    });
+
+    d.Register("kernel32.dll", "GetModuleHandleExW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t phModule = ctx.Arg(2);
+        if (phModule) ctx.Memory().WritePointer(phModule, ctx.GetEmulator().ImageBase());
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "GetModuleFileNameA", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t buf = ctx.Arg(1);
+        uint32_t size = static_cast<uint32_t>(ctx.Arg(2));
+        auto fname = FsPathToUtf8(ctx.GetEmulator().LoadedExePath());
+        std::string full = Utf8ToCp932("C:\\Game\\" + fname);
+        if (buf && size > 0) {
+            std::string trimmed = full.substr(0, size - 1);
+            ctx.Memory().WriteCString(buf, trimmed);
+            return trimmed.size();
+        }
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetModuleFileNameW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t buf = ctx.Arg(1);
+        uint32_t size = static_cast<uint32_t>(ctx.Arg(2));
+        auto fname = FsPathToUtf8(ctx.GetEmulator().LoadedExePath());
+        std::u16string full = Utf8ToUtf16("C:\\Game\\" + fname);
+        if (buf && size > 0) {
+            std::u16string trimmed = full.substr(0, size - 1);
+            ctx.Memory().WriteWString(buf, trimmed);
+            return trimmed.size();
+        }
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "LoadLibraryA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        std::string name = HleDispatcher::NormalizeDllName(ctx.Memory().ReadCString(ctx.Arg(0)));
+        uint64_t mod = ctx.Memory().AllocateHeap(name.size() + 1, false);
+        ctx.Memory().WriteCString(mod, name);
+        return mod;
+    });
+
+    d.Register("kernel32.dll", "LoadLibraryW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        std::string name = HleDispatcher::NormalizeDllName(Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))));
+        uint64_t mod = ctx.Memory().AllocateHeap(name.size() + 1, false);
+        ctx.Memory().WriteCString(mod, name);
+        return mod;
+    });
+
+    d.Register("kernel32.dll", "LoadLibraryExW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        std::string name = HleDispatcher::NormalizeDllName(Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))));
+        uint64_t mod = ctx.Memory().AllocateHeap(name.size() + 1, false);
+        ctx.Memory().WriteCString(mod, name);
+        return mod;
+    });
+
+    d.Register("kernel32.dll", "FreeLibrary", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+
+    d.Register("kernel32.dll", "GetProcAddress", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t hmod = ctx.Arg(0);
+        uint64_t name_or_ord = ctx.Arg(1);
+        std::string dll = "kernel32.dll";
+        if (hmod != 0 && hmod != ctx.GetEmulator().ImageBase() && hmod != 0x70000000ULL) {
+            std::string candidate = ctx.Memory().ReadCString(hmod, 260);
+            if (!candidate.empty()) dll = candidate;
+        }
+        std::string func;
+        if ((name_or_ord >> 16) == 0) {
+            func = "Ordinal_" + std::to_string(name_or_ord & 0xFFFFU);
+        } else {
+            func = ctx.Memory().ReadCString(name_or_ord, 260);
+        }
+        uint64_t stub = ctx.GetEmulator().Dispatcher().FindRegisteredStub(dll, func);
+        if (stub == 0 && dll == "kernel32.dll") {
+            // Try common DLLs if hModule came from GetModuleHandle(NULL)/unknown
+            for (const char* try_dll : {"user32.dll", "ucrtbase.dll", "winmm.dll", "d3d9.dll"}) {
+                stub = ctx.GetEmulator().Dispatcher().FindRegisteredStub(try_dll, func);
+                if (stub != 0) break;
+            }
+        }
+        if (stub == 0) {
+            ctx.GetEmulator().SetLastError(127);  // ERROR_PROC_NOT_FOUND
+        }
+        return stub;
+    });
+
+    d.Register("kernel32.dll", "ExitProcess", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t code = static_cast<uint32_t>(ctx.Arg(0));
+        ctx.GetEmulator().NotifyExitProcess(code);
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "TerminateProcess", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().NotifyExitProcess(static_cast<uint32_t>(ctx.Arg(1)));
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "GetCurrentProcess", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFFFULL : 0xFFFFFFFFULL;
+    });
+    d.Register("kernel32.dll", "GetCurrentProcessId", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 1000; });
+    d.Register("kernel32.dll", "GetCurrentThread", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFFEULL : 0xFFFFFFFEULL;
+    });
+    d.Register("kernel32.dll", "GetCurrentThreadId", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 1001; });
+
+    d.Register("kernel32.dll", "GetCommandLineA", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!st->cmdline_a_addr) {
+            std::string cmd = ctx.GetEmulator().CommandLineUtf8();
+            if (cmd.empty()) cmd = "app.exe";
+            std::string cp = Utf8ToCp932(cmd);
+            st->cmdline_a_addr = ctx.Memory().AllocateHeap(cp.size() + 1, false);
+            ctx.Memory().WriteCString(st->cmdline_a_addr, cp);
+        }
+        return st->cmdline_a_addr;
+    });
+
+    d.Register("kernel32.dll", "GetCommandLineW", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!st->cmdline_w_addr) {
+            std::string cmd = ctx.GetEmulator().CommandLineUtf8();
+            if (cmd.empty()) cmd = "app.exe";
+            std::u16string u16 = Utf8ToUtf16(cmd);
+            st->cmdline_w_addr = ctx.Memory().AllocateHeap((u16.size() + 1) * 2, false);
+            ctx.Memory().WriteWString(st->cmdline_w_addr, u16);
+        }
+        return st->cmdline_w_addr;
+    });
+
+    d.Register("kernel32.dll", "GetStartupInfoA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        uint32_t sz = ctx.Is64Bit() ? 104U : 68U;
+        if (ptr) {
+            ctx.Memory().ZeroFill(ptr, sz);
+            ctx.Memory().WriteU32(ptr, sz);
+        }
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetStartupInfoW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        uint32_t sz = ctx.Is64Bit() ? 104U : 68U;
+        if (ptr) {
+            ctx.Memory().ZeroFill(ptr, sz);
+            ctx.Memory().WriteU32(ptr, sz);
+        }
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetEnvironmentStrings", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!st->env_a_addr) {
+            const char env[] = "PATH=C:\\Game\0\0";
+            st->env_a_addr = ctx.Memory().AllocateHeap(sizeof(env), false);
+            ctx.Memory().WriteBytes(st->env_a_addr, env, sizeof(env));
+        }
+        return st->env_a_addr;
+    });
+
+    d.Register("kernel32.dll", "GetEnvironmentStringsW", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!st->env_w_addr) {
+            const char16_t env[] = u"PATH=C:\\Game\0";
+            st->env_w_addr = ctx.Memory().AllocateHeap(sizeof(env) + 2, true);
+            ctx.Memory().WriteBytes(st->env_w_addr, env, sizeof(env));
+        }
+        return st->env_w_addr;
+    });
+
+    d.Register("kernel32.dll", "FreeEnvironmentStringsA", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "FreeEnvironmentStringsW", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+
+    d.Register("kernel32.dll", "GetVersion", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 0x4A61000AULL; });
+    d.Register("kernel32.dll", "GetVersionExA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t p = ctx.Arg(0);
+        if (p) {
+            ctx.Memory().WriteU32(p + 4, 10);
+            ctx.Memory().WriteU32(p + 8, 0);
+            ctx.Memory().WriteU32(p + 12, 19045);
+            ctx.Memory().WriteU32(p + 16, 2);
+        }
+        return 1;
+    });
+    d.Register("kernel32.dll", "GetVersionExW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t p = ctx.Arg(0);
+        if (p) {
+            ctx.Memory().WriteU32(p + 4, 10);
+            ctx.Memory().WriteU32(p + 8, 0);
+            ctx.Memory().WriteU32(p + 12, 19045);
+            ctx.Memory().WriteU32(p + 16, 2);
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "GetLastError", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().GetLastError();
+    });
+    d.Register("kernel32.dll", "SetLastError", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().SetLastError(static_cast<uint32_t>(ctx.Arg(0)));
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetConsoleMode", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t mode_ptr = ctx.Arg(1);
+        if (mode_ptr) ctx.Memory().WriteU32(mode_ptr, 0x0007U);
+        return 1;
+    });
+    d.Register("kernel32.dll", "GetConsoleCP", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 932; });
+    d.Register("kernel32.dll", "GetConsoleOutputCP", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 932; });
+    d.Register("kernel32.dll", "IsProcessorFeaturePresent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t feat = static_cast<uint32_t>(ctx.Arg(0));
+        return (feat == 6 || feat == 10 || feat == 13 || feat == 23) ? 1 : 0;  // SSE/SSE2/FastFail
+    });
+    d.Register("kernel32.dll", "IsDebuggerPresent", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("kernel32.dll", "SetUnhandledExceptionFilter", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("kernel32.dll", "UnhandledExceptionFilter", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "EncodePointer", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t { return ctx.Arg(0); });
+    d.Register("kernel32.dll", "DecodePointer", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t { return ctx.Arg(0); });
+
+    // --- Synchronization & TLS ---
+    d.Register("kernel32.dll", "InitializeCriticalSection", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("kernel32.dll", "InitializeCriticalSectionAndSpinCount", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "InitializeCriticalSectionEx", CallingConv::Stdcall, 3, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "EnterCriticalSection", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("kernel32.dll", "LeaveCriticalSection", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("kernel32.dll", "DeleteCriticalSection", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+
+    d.Register("kernel32.dll", "TlsAlloc", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().AllocTlsSlot();
+    });
+    d.Register("kernel32.dll", "TlsFree", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().FreeTlsSlot(static_cast<uint32_t>(ctx.Arg(0))) ? 1 : 0;
+    });
+    d.Register("kernel32.dll", "TlsGetValue", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().SetLastError(0);
+        return ctx.GetEmulator().GetTlsValue(static_cast<uint32_t>(ctx.Arg(0)));
+    });
+    d.Register("kernel32.dll", "TlsSetValue", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().SetTlsValue(static_cast<uint32_t>(ctx.Arg(0)), ctx.Arg(1)) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "FlsAlloc", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().AllocTlsSlot();
+    });
+    d.Register("kernel32.dll", "FlsFree", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().FreeTlsSlot(static_cast<uint32_t>(ctx.Arg(0))) ? 1 : 0;
+    });
+    d.Register("kernel32.dll", "FlsGetValue", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().GetTlsValue(static_cast<uint32_t>(ctx.Arg(0)));
+    });
+    d.Register("kernel32.dll", "FlsSetValue", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().SetTlsValue(static_cast<uint32_t>(ctx.Arg(0)), ctx.Arg(1)) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "CreateMutexA", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Mutex, std::make_shared<SyncMutex>());
+    });
+    d.Register("kernel32.dll", "CreateMutexW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Mutex, std::make_shared<SyncMutex>());
+    });
+    d.Register("kernel32.dll", "CreateEventA", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        auto ev = std::make_shared<SyncEvent>();
+        ev->manual_reset = ctx.Arg(1) != 0;
+        ev->signaled = ctx.Arg(2) != 0;
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Event, ev);
+    });
+    d.Register("kernel32.dll", "CreateEventW", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        auto ev = std::make_shared<SyncEvent>();
+        ev->manual_reset = ctx.Arg(1) != 0;
+        ev->signaled = ctx.Arg(2) != 0;
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Event, ev);
+    });
+    d.Register("kernel32.dll", "SetEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        if (auto ev = ctx.GetEmulator().Handles().Get<SyncEvent>(ctx.Arg(0), HandleKind::Event)) {
+            ev->signaled = true;
+            return 1;
+        }
+        return 0;
+    });
+    d.Register("kernel32.dll", "ResetEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        if (auto ev = ctx.GetEmulator().Handles().Get<SyncEvent>(ctx.Arg(0), HandleKind::Event)) {
+            ev->signaled = false;
+            return 1;
+        }
+        return 0;
+    });
+    d.Register("kernel32.dll", "WaitForSingleObject", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t {
+        return 0;  // WAIT_OBJECT_0
+    });
+
+    d.Register("kernel32.dll", "CreateThread", CallingConv::Stdcall, 6, [](HleContext& ctx) -> uint64_t {
+        auto st = GetK32State(ctx.GetEmulator());
+        auto th = std::make_shared<ThreadObj>();
+        th->tid = st->next_tid++;
+        uint64_t tid_ptr = ctx.Arg(5);
+        if (tid_ptr) ctx.Memory().WriteU32(tid_ptr, th->tid);
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Thread, th);
+    });
+
+    d.Register("kernel32.dll", "InitializeSListHead", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptr = ctx.Arg(0);
+        if (ptr) ctx.Memory().ZeroFill(ptr, ctx.Is64Bit() ? 16 : 8);
+        return 0;
+    });
+    d.Register("kernel32.dll", "InterlockedFlushSList", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+
+    // --- Codepage & String ---
+    d.Register("kernel32.dll", "GetACP", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 932; });
+    d.Register("kernel32.dll", "GetOEMCP", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 932; });
+    d.Register("kernel32.dll", "IsDBCSLeadByte", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return IsCp932LeadByte(static_cast<uint8_t>(ctx.Arg(0))) ? 1 : 0;
+    });
+    d.Register("kernel32.dll", "IsDBCSLeadByteEx", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t cp = static_cast<uint32_t>(ctx.Arg(0));
+        if (cp == 0 || cp == 1 || cp == 932) {
+            return IsCp932LeadByte(static_cast<uint8_t>(ctx.Arg(1))) ? 1 : 0;
+        }
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetCPInfo", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t cp = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t ptr = ctx.Arg(1);
+        if (!ptr) return 0;
+        ctx.Memory().ZeroFill(ptr, 20);
+        if (cp == 65001) {
+            ctx.Memory().WriteU32(ptr + 0, 4);
+            ctx.Memory().WriteU8(ptr + 4, '?');
+        } else {
+            ctx.Memory().WriteU32(ptr + 0, 2);
+            ctx.Memory().WriteU8(ptr + 4, '?');
+            uint8_t lead[12] = {0x81, 0x9F, 0xE0, 0xFC, 0, 0};
+            ctx.Memory().WriteBytes(ptr + 6, lead, sizeof(lead));
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "MultiByteToWideChar", CallingConv::Stdcall, 6, [](HleContext& ctx) -> uint64_t {
+        uint32_t cp = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t src_ptr = ctx.Arg(2);
+        int32_t src_len = ctx.ArgI32(3);
+        uint64_t dst_ptr = ctx.Arg(4);
+        int32_t dst_len = ctx.ArgI32(5);
+        if (!src_ptr) return 0;
+
+        std::string src;
+        if (src_len < 0) {
+            src = ctx.Memory().ReadCString(src_ptr);
+            src.push_back('\0');
+        } else {
+            src.resize(static_cast<size_t>(src_len));
+            ctx.Memory().ReadBytes(src_ptr, src.data(), static_cast<size_t>(src_len));
+        }
+        std::u16string u16 = MultiByteToUtf16(cp, src);
+        if (dst_len == 0) {
+            return u16.size();
+        }
+        size_t copy_n = std::min<size_t>(u16.size(), static_cast<size_t>(dst_len));
+        ctx.Memory().WriteBytes(dst_ptr, u16.data(), copy_n * 2);
+        return copy_n;
+    });
+
+    d.Register("kernel32.dll", "WideCharToMultiByte", CallingConv::Stdcall, 8, [](HleContext& ctx) -> uint64_t {
+        uint32_t cp = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t src_ptr = ctx.Arg(2);
+        int32_t src_len = ctx.ArgI32(3);
+        uint64_t dst_ptr = ctx.Arg(4);
+        int32_t dst_len = ctx.ArgI32(5);
+        if (!src_ptr) return 0;
+
+        std::u16string src;
+        if (src_len < 0) {
+            src = ctx.Memory().ReadWString(src_ptr);
+            src.push_back(u'\0');
+        } else {
+            src.resize(static_cast<size_t>(src_len));
+            ctx.Memory().ReadBytes(src_ptr, src.data(), static_cast<size_t>(src_len) * 2);
+        }
+        std::string mb = Utf16ToMultiByte(cp, src);
+        if (dst_len == 0) {
+            return mb.size();
+        }
+        size_t copy_n = std::min<size_t>(mb.size(), static_cast<size_t>(dst_len));
+        ctx.Memory().WriteBytes(dst_ptr, mb.data(), copy_n);
+        return copy_n;
+    });
+
+    d.Register("kernel32.dll", "LCMapStringA", CallingConv::Stdcall, 6, [](HleContext& ctx) -> uint64_t {
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(1));
+        uint64_t src_ptr = ctx.Arg(2);
+        int32_t src_len = ctx.ArgI32(3);
+        uint64_t dst_ptr = ctx.Arg(4);
+        int32_t dst_len = ctx.ArgI32(5);
+        std::string s = (src_len < 0) ? (ctx.Memory().ReadCString(src_ptr) + '\0') : ([&] {
+            std::string t(static_cast<size_t>(src_len), '\0');
+            ctx.Memory().ReadBytes(src_ptr, t.data(), static_cast<size_t>(src_len));
+            return t;
+        }());
+        if (flags & 0x0100U) {  // LCMAP_LOWERCASE
+            for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        } else if (flags & 0x0200U) {  // LCMAP_UPPERCASE
+            for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        if (dst_len == 0) return s.size();
+        size_t n = std::min<size_t>(s.size(), static_cast<size_t>(dst_len));
+        ctx.Memory().WriteBytes(dst_ptr, s.data(), n);
+        return n;
+    });
+
+    d.Register("kernel32.dll", "LCMapStringW", CallingConv::Stdcall, 6, [](HleContext& ctx) -> uint64_t {
+        uint64_t src_ptr = ctx.Arg(2);
+        int32_t src_len = ctx.ArgI32(3);
+        uint64_t dst_ptr = ctx.Arg(4);
+        int32_t dst_len = ctx.ArgI32(5);
+        std::u16string s = (src_len < 0) ? (ctx.Memory().ReadWString(src_ptr) + u'\0') : ([&] {
+            std::u16string t(static_cast<size_t>(src_len), u'\0');
+            ctx.Memory().ReadBytes(src_ptr, t.data(), static_cast<size_t>(src_len) * 2);
+            return t;
+        }());
+        if (dst_len == 0) return s.size();
+        size_t n = std::min<size_t>(s.size(), static_cast<size_t>(dst_len));
+        ctx.Memory().WriteBytes(dst_ptr, s.data(), n * 2);
+        return n;
+    });
+
+    d.Register("kernel32.dll", "LCMapStringEx", CallingConv::Stdcall, 9, [](HleContext& ctx) -> uint64_t {
+        uint64_t src_ptr = ctx.Arg(2);
+        int32_t src_len = ctx.ArgI32(3);
+        uint64_t dst_ptr = ctx.Arg(4);
+        int32_t dst_len = ctx.ArgI32(5);
+        std::u16string s = (src_len < 0) ? (ctx.Memory().ReadWString(src_ptr) + u'\0') : ([&] {
+            std::u16string t(static_cast<size_t>(src_len), u'\0');
+            ctx.Memory().ReadBytes(src_ptr, t.data(), static_cast<size_t>(src_len) * 2);
+            return t;
+        }());
+        if (dst_len == 0) return s.size();
+        size_t n = std::min<size_t>(s.size(), static_cast<size_t>(dst_len));
+        ctx.Memory().WriteBytes(dst_ptr, s.data(), n * 2);
+        return n;
+    });
+
+    d.Register("kernel32.dll", "GetStringTypeW", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint64_t src_ptr = ctx.Arg(1);
+        int32_t cch = ctx.ArgI32(2);
+        uint64_t out_ptr = ctx.Arg(3);
+        if (!src_ptr || !out_ptr) return 0;
+        std::u16string s = (cch < 0) ? ctx.Memory().ReadWString(src_ptr) : ([&] {
+            std::u16string t(static_cast<size_t>(cch), u'\0');
+            ctx.Memory().ReadBytes(src_ptr, t.data(), static_cast<size_t>(cch) * 2);
+            return t;
+        }());
+        for (size_t i = 0; i < s.size(); ++i) {
+            uint16_t flags = 0;
+            char16_t c = s[i];
+            if (c >= u'A' && c <= u'Z') flags |= 0x0001;
+            if (c >= u'a' && c <= u'z') flags |= 0x0002;
+            if (c >= u'0' && c <= u'9') flags |= 0x0004;
+            if (c == u' ' || c == u'\t' || c == u'\n' || c == u'\r') flags |= 0x0008;
+            ctx.Memory().WriteU16(out_ptr + i * 2, flags);
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "lstrlenA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.Memory().ReadCString(ctx.Arg(0)).size();
+    });
+    d.Register("kernel32.dll", "lstrlenW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        return ctx.Memory().ReadWString(ctx.Arg(0)).size();
+    });
+    d.Register("kernel32.dll", "lstrcpyA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t dst = ctx.Arg(0);
+        ctx.Memory().WriteCString(dst, ctx.Memory().ReadCString(ctx.Arg(1)));
+        return dst;
+    });
+    d.Register("kernel32.dll", "lstrcpyW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t dst = ctx.Arg(0);
+        ctx.Memory().WriteWString(dst, ctx.Memory().ReadWString(ctx.Arg(1)));
+        return dst;
+    });
+    d.Register("kernel32.dll", "OutputDebugStringA", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().Log(LogLevel::Debug, "[OutputDebugStringA] " + Cp932ToUtf8(ctx.Memory().ReadCString(ctx.Arg(0))));
+        return 0;
+    });
+    d.Register("kernel32.dll", "OutputDebugStringW", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().Log(LogLevel::Debug, "[OutputDebugStringW] " + Utf16ToUtf8(ctx.Memory().ReadWString(ctx.Arg(0))));
+        return 0;
+    });
+}
+
+}  // namespace aetherwin::hle

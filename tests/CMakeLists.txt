@@ -1,0 +1,25 @@
+add_executable(test_runner
+    test_runner.cpp
+)
+
+target_link_libraries(test_runner
+    PRIVATE
+        aetherwin_core
+)
+
+target_compile_definitions(test_runner
+    PRIVATE
+        AETHERWIN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        AETHERWIN_FIXTURES_BIN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/bin"
+)
+
+if(MSVC)
+    target_compile_definitions(test_runner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_options(test_runner PRIVATE /W4 /utf-8 /permissive-)
+else()
+    target_compile_options(test_runner PRIVATE -Wall -Wextra)
+endif()
+
+add_test(NAME aetherwin_m1 COMMAND test_runner --suite m1)
+add_test(NAME aetherwin_m2 COMMAND test_runner --suite m2)
+add_test(NAME aetherwin_m3 COMMAND test_runner --suite m3)

@@ -1,0 +1,374 @@
+#include "aetherwin/emulator.hpp"
+
+#include <unicorn/unicorn.h>
+
+#include <algorithm>
+#include <fstream>
+
+#include "aetherwin/hle/crt.hpp"
+#include "aetherwin/hle/d3d8.hpp"
+#include "aetherwin/hle/d3d9.hpp"
+#include "aetherwin/hle/dinput8.hpp"
+#include "aetherwin/hle/dsound.hpp"
+#include "aetherwin/hle/gdi32.hpp"
+#include "aetherwin/hle/kernel32.hpp"
+#include "aetherwin/hle/user32.hpp"
+#include "aetherwin/hle/winmm.hpp"
+#include "aetherwin/hle/xinput.hpp"
+
+namespace aetherwin {
+
+Emulator::Emulator() {
+    tls_allocated_.assign(128, false);
+    tls_values_.assign(128, 0);
+}
+
+Emulator::~Emulator() {
+    cpu_.Shutdown();
+}
+
+void Emulator::SetBackends(IRenderBackend* render, IAudioBackend* audio, IInputBackend* input) {
+    render_backend_ = render;
+    audio_backend_ = audio;
+    input_backend_ = input;
+}
+
+void Emulator::SetLogCallback(LogCallback cb) {
+    log_cb_ = std::move(cb);
+}
+
+void Emulator::SetConsoleOutputCallback(ConsoleOutputCallback cb) {
+    console_cb_ = std::move(cb);
+}
+
+void Emulator::Configure(const EmulatorConfig& cfg) {
+    config_ = cfg;
+    virtual_ms_ = cfg.virtual_ticks_ms;
+}
+
+void Emulator::Log(LogLevel level, const std::string& msg) const {
+    if (log_cb_) {
+        log_cb_(level, msg);
+    }
+}
+
+void Emulator::EmitConsoleOutput(const std::string& text) {
+    if (console_cb_) {
+        console_cb_(text);
+    }
+}
+
+uint64_t Emulator::GetReturnSentinel() const noexcept {
+    return (loaded_image_.arch == Arch::X86_64) ? layout64::kReturnSentinel : layout32::kReturnSentinel;
+}
+
+bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string& out_error) {
+    exe_path_ = exe_path;
+    exited_ = false;
+    faulted_ = false;
+    running_ = false;
+    frame_boundary_hit_ = false;
+    exit_code_ = 0;
+    last_error_ = 0;
+    handles_.Clear();
+    state_objects_.clear();
+    dispatcher_.Reset();
+    std::fill(tls_allocated_.begin(), tls_allocated_.end(), false);
+    std::fill(tls_values_.begin(), tls_values_.end(), 0);
+    start_time_ = std::chrono::steady_clock::now();
+    virtual_ms_ = config_.virtual_ticks_ms;
+
+    std::ifstream ifs(exe_path, std::ios::binary | std::ios::ate);
+    if (!ifs.is_open()) {
+        out_error = "Failed to open executable file";
+        return false;
+    }
+    auto sz = ifs.tellg();
+    if (sz <= 0) {
+        out_error = "Executable file is empty";
+        return false;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    ifs.seekg(0, std::ios::beg);
+    ifs.read(reinterpret_cast<char*>(bytes.data()), sz);
+
+    Arch arch = Arch::X86_32;
+    if (!PeLoader::DetectArchitecture(bytes, arch, out_error)) {
+        return false;
+    }
+
+    if (!cpu_.Initialize(arch, memory_, log_cb_)) {
+        out_error = "Failed to initialize Unicorn CPU engine";
+        return false;
+    }
+
+    uint64_t stub_base = (arch == Arch::X86_64) ? layout64::kStubBase : layout32::kStubBase;
+    uint64_t stub_size = (arch == Arch::X86_64) ? layout64::kStubSize : layout32::kStubSize;
+    uint64_t sentinel = (arch == Arch::X86_64) ? layout64::kReturnSentinel : layout32::kReturnSentinel;
+
+    dispatcher_.Initialize(arch, stub_base, stub_size, log_cb_);
+    RegisterAllHleModules();
+
+    if (exe_path.has_parent_path()) {
+        vfs_.SetGameRoot(exe_path.parent_path());
+    }
+
+    if (!PeLoader::Load(bytes, memory_, dispatcher_, loaded_image_)) {
+        out_error = loaded_image_.error_message;
+        return false;
+    }
+
+    if (!cpu_.SetupEnvironment(loaded_image_.image_base, stub_base, stub_size, sentinel)) {
+        out_error = "Failed to setup virtual memory / TEB / PEB";
+        return false;
+    }
+
+    cpu_.SetIP(loaded_image_.entry_point);
+    return true;
+}
+
+void Emulator::RegisterAllHleModules() {
+    hle::RegisterKernel32(*this);
+    hle::RegisterCrt(*this);
+    hle::RegisterUser32(*this);
+    hle::RegisterGdi32(*this);
+    hle::RegisterWinmm(*this);
+    hle::RegisterDirect3D9(*this);
+    hle::RegisterDirect3D8(*this);
+    hle::RegisterDirectSound(*this);
+    hle::RegisterDirectInput8(*this);
+    hle::RegisterXInput(*this);
+}
+
+bool Emulator::RunToExit(uint32_t max_hle_steps) {
+    if (exited_ || faulted_) {
+        return !faulted_;
+    }
+    running_ = true;
+    uint64_t sentinel = GetReturnSentinel();
+
+    for (uint32_t step = 0; step < max_hle_steps && running_ && !exited_ && !faulted_; ++step) {
+        uint64_t ip = cpu_.GetIP();
+        if (ip == sentinel) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            exit_code_ = static_cast<uint32_t>(ret);
+            exited_ = true;
+            break;
+        }
+        RunStopReason reason = cpu_.RunUntil(ip, sentinel);
+        if (reason == RunStopReason::StubCall) {
+            auto stub_id = cpu_.PendingStubId();
+            cpu_.ClearPendingStub();
+            if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
+                faulted_ = true;
+                break;
+            }
+        } else if (reason == RunStopReason::ReachedUntil) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            exit_code_ = static_cast<uint32_t>(ret);
+            exited_ = true;
+            break;
+        } else if (reason == RunStopReason::Fault) {
+            faulted_ = true;
+            break;
+        } else if (reason == RunStopReason::Stopped) {
+            if (!running_) break;
+        }
+    }
+    return !faulted_ && exited_;
+}
+
+bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
+    if (exited_ || faulted_) {
+        return false;
+    }
+    running_ = true;
+    frame_boundary_hit_ = false;
+    uint64_t sentinel = GetReturnSentinel();
+
+    for (uint32_t step = 0; step < max_hle_steps_per_frame && running_ && !exited_ && !faulted_ && !frame_boundary_hit_; ++step) {
+        uint64_t ip = cpu_.GetIP();
+        if (ip == sentinel) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            exit_code_ = static_cast<uint32_t>(ret);
+            exited_ = true;
+            break;
+        }
+        RunStopReason reason = cpu_.RunUntil(ip, sentinel);
+        if (reason == RunStopReason::StubCall) {
+            auto stub_id = cpu_.PendingStubId();
+            cpu_.ClearPendingStub();
+            if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
+                faulted_ = true;
+                break;
+            }
+        } else if (reason == RunStopReason::ReachedUntil) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            exit_code_ = static_cast<uint32_t>(ret);
+            exited_ = true;
+            break;
+        } else if (reason == RunStopReason::Fault) {
+            faulted_ = true;
+            break;
+        } else if (reason == RunStopReason::Stopped) {
+            if (!running_) break;
+        }
+    }
+    return !faulted_;
+}
+
+void Emulator::Stop() {
+    running_ = false;
+    cpu_.RequestStop();
+}
+
+uint64_t Emulator::CallGuestFunction(uint64_t addr, const std::vector<uint64_t>& args) {
+    if (addr == 0 || faulted_) {
+        return 0;
+    }
+    CpuContextSnapshot saved = cpu_.SaveContext();
+    uint64_t sentinel = GetReturnSentinel();
+    uint64_t sp = cpu_.GetSP();
+
+    if (loaded_image_.arch == Arch::X86_64) {
+        // Align stack to 16 bytes, reserve stack args + 32B shadow space + 8B return sentinel
+        size_t extra_args = args.size() > 4 ? (args.size() - 4) : 0;
+        uint64_t frame_bytes = AlignUp(32 + extra_args * 8 + 8, 16);
+        uint64_t new_rsp = (sp & ~0xFULL) - frame_bytes;
+        // Make sure RSP % 16 == 8 on entry (callee sees return address at [RSP])
+        if ((new_rsp & 0xFULL) == 0) {
+            new_rsp -= 8;
+        }
+        if (args.size() > 0) cpu_.SetReg(UC_X86_REG_RCX, args[0]);
+        if (args.size() > 1) cpu_.SetReg(UC_X86_REG_RDX, args[1]);
+        if (args.size() > 2) cpu_.SetReg(UC_X86_REG_R8, args[2]);
+        if (args.size() > 3) cpu_.SetReg(UC_X86_REG_R9, args[3]);
+        for (size_t i = 4; i < args.size(); ++i) {
+            memory_.WriteU64(new_rsp + 8 + i * 8, args[i]);
+        }
+        memory_.WriteU64(new_rsp, sentinel);
+        cpu_.SetSP(new_rsp);
+    } else {
+        uint64_t new_esp = sp - (args.size() + 1) * 4;
+        memory_.WriteU32(new_esp, static_cast<uint32_t>(sentinel));
+        for (size_t i = 0; i < args.size(); ++i) {
+            memory_.WriteU32(new_esp + 4 + i * 4, static_cast<uint32_t>(args[i]));
+        }
+        cpu_.SetSP(new_esp);
+    }
+
+    cpu_.SetIP(addr);
+
+    uint64_t result = 0;
+    for (uint32_t step = 0; step < 500000 && !exited_ && !faulted_; ++step) {
+        uint64_t ip = cpu_.GetIP();
+        if (ip == sentinel) {
+            result = (loaded_image_.arch == Arch::X86_64)
+                         ? cpu_.GetReg(UC_X86_REG_RAX)
+                         : cpu_.GetReg(UC_X86_REG_EAX);
+            break;
+        }
+        RunStopReason reason = cpu_.RunUntil(ip, sentinel);
+        if (reason == RunStopReason::StubCall) {
+            auto stub_id = cpu_.PendingStubId();
+            cpu_.ClearPendingStub();
+            if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
+                faulted_ = true;
+                break;
+            }
+        } else if (reason == RunStopReason::ReachedUntil) {
+            result = (loaded_image_.arch == Arch::X86_64)
+                         ? cpu_.GetReg(UC_X86_REG_RAX)
+                         : cpu_.GetReg(UC_X86_REG_EAX);
+            break;
+        } else if (reason == RunStopReason::Fault) {
+            faulted_ = true;
+            break;
+        } else if (reason == RunStopReason::Stopped && !running_) {
+            break;
+        }
+    }
+
+    cpu_.RestoreContext(saved);
+    return result;
+}
+
+void Emulator::NotifyExitProcess(uint32_t exit_code) {
+    exit_code_ = exit_code;
+    exited_ = true;
+    running_ = false;
+    cpu_.RequestStop();
+}
+
+void Emulator::NotifyFrameBoundary() {
+    frame_boundary_hit_ = true;
+}
+
+uint64_t Emulator::GetTickCount64() {
+    if (config_.deterministic_clock) {
+        return virtual_ms_;
+    }
+    auto now = std::chrono::steady_clock::now();
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - start_time_).count()) + virtual_ms_;
+}
+
+uint64_t Emulator::GetQpcCounter() {
+    // 10 MHz (10,000 ticks per ms)
+    return GetTickCount64() * 10000ULL;
+}
+
+void Emulator::AdvanceVirtualClockMs(uint64_t delta_ms) {
+    virtual_ms_ += delta_ms;
+}
+
+uint32_t Emulator::AllocTlsSlot() {
+    for (uint32_t i = 0; i < tls_allocated_.size(); ++i) {
+        if (!tls_allocated_[i]) {
+            tls_allocated_[i] = true;
+            tls_values_[i] = 0;
+            return i;
+        }
+    }
+    uint32_t idx = static_cast<uint32_t>(tls_allocated_.size());
+    tls_allocated_.push_back(true);
+    tls_values_.push_back(0);
+    return idx;
+}
+
+bool Emulator::FreeTlsSlot(uint32_t index) {
+    if (index >= tls_allocated_.size() || !tls_allocated_[index]) {
+        return false;
+    }
+    tls_allocated_[index] = false;
+    tls_values_[index] = 0;
+    return true;
+}
+
+uint64_t Emulator::GetTlsValue(uint32_t index) const {
+    if (index >= tls_values_.size() || !tls_allocated_[index]) {
+        return 0;
+    }
+    return tls_values_[index];
+}
+
+bool Emulator::SetTlsValue(uint32_t index, uint64_t value) {
+    if (index >= tls_values_.size() || !tls_allocated_[index]) {
+        return false;
+    }
+    tls_values_[index] = value;
+    return true;
+}
+
+void Emulator::SetStateObject(const std::string& key, std::shared_ptr<void> obj) {
+    state_objects_[key] = std::move(obj);
+}
+
+}  // namespace aetherwin

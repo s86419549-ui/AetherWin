@@ -1,0 +1,59 @@
+#pragma once
+
+#import <MetalKit/MetalKit.h>
+
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+#include "aetherwin/backends.hpp"
+
+namespace aetherwin {
+
+class MetalRenderBackend : public IRenderBackend {
+public:
+    MetalRenderBackend();
+    ~MetalRenderBackend() override;
+
+    void AttachMTKView(MTKView *view);
+    void RenderToMTKView(MTKView *view);
+
+    bool Init(uint32_t width, uint32_t height) override;
+    void PresentFramebuffer(const uint8_t* rgba, uint32_t width, uint32_t height) override;
+
+    TextureHandle CreateTexture(uint32_t width, uint32_t height) override;
+    void UpdateTexture(TextureHandle handle, const uint8_t* rgba, uint32_t width, uint32_t height) override;
+    void DestroyTexture(TextureHandle handle) override;
+
+    void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) override;
+    void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
+    void EndFrameAndPresent() override;
+
+private:
+    id<MTLRenderPipelineState> GetOrCreatePipeline(bool is_2d_rhw, bool textured, BlendMode blend, MTLPixelFormat color_fmt);
+
+    id<MTLDevice> device_ = nil;
+    id<MTLCommandQueue> command_queue_ = nil;
+    id<MTLLibrary> shader_lib_ = nil;
+    id<MTLSamplerState> sampler_ = nil;
+    __weak MTKView *mtk_view_ = nil;
+    id<MTKViewDelegate> delegate_ = nil;
+
+    std::mutex mu_;
+    uint32_t virtual_width_ = 640;
+    uint32_t virtual_height_ = 480;
+
+    TextureHandle next_tex_handle_ = 1;
+    std::unordered_map<TextureHandle, id<MTLTexture>> textures_;
+    id<MTLTexture> gdi_fb_texture_ = nil;
+    bool has_gdi_fb_ = false;
+
+    uint32_t pending_clear_argb_ = 0xFF000000U;
+    std::vector<D3DDrawCommand> staging_cmds_;
+    std::vector<D3DDrawCommand> ready_cmds_;
+    uint32_t ready_clear_argb_ = 0xFF000000U;
+
+    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> pso_cache_;
+};
+
+}  // namespace aetherwin

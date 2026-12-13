@@ -1,0 +1,145 @@
+#include "aetherwin/hle/winmm.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "aetherwin/emulator.hpp"
+
+namespace aetherwin::hle {
+
+namespace {
+
+uint32_t MapXInputToJoyButtons(uint32_t xb) {
+    uint32_t jb = 0;
+    if (xb & 0x1000U) jb |= (1U << 0);  // A -> Btn1
+    if (xb & 0x2000U) jb |= (1U << 1);  // B -> Btn2
+    if (xb & 0x4000U) jb |= (1U << 2);  // X -> Btn3
+    if (xb & 0x8000U) jb |= (1U << 3);  // Y -> Btn4
+    if (xb & 0x0100U) jb |= (1U << 4);  // LB -> Btn5
+    if (xb & 0x0200U) jb |= (1U << 5);  // RB -> Btn6
+    if (xb & 0x0020U) jb |= (1U << 6);  // Back -> Btn7
+    if (xb & 0x0010U) jb |= (1U << 7);  // Start -> Btn8
+    return jb;
+}
+
+uint32_t MapDpadToPov(uint32_t xb) {
+    bool up = (xb & 0x0001U) != 0;
+    bool down = (xb & 0x0002U) != 0;
+    bool left = (xb & 0x0004U) != 0;
+    bool right = (xb & 0x0008U) != 0;
+    if (up && right) return 4500;
+    if (right && down) return 13500;
+    if (down && left) return 22500;
+    if (left && up) return 31500;
+    if (up) return 0;
+    if (right) return 9000;
+    if (down) return 18000;
+    if (left) return 27000;
+    return 0xFFFFU;  // JOY_POVCENTERED (65535)
+}
+
+uint32_t FloatAxisToU16(float v) {
+    float clamped = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<uint32_t>(std::lround((clamped + 1.0f) * 0.5f * 65535.0f));
+}
+
+}  // namespace
+
+void RegisterWinmm(Emulator& emu) {
+    auto& d = emu.Dispatcher();
+
+    d.Register("winmm.dll", "timeGetTime", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return static_cast<uint32_t>(ctx.GetEmulator().GetTickCount64() & 0xFFFFFFFFULL);
+    });
+    d.Register("winmm.dll", "timeBeginPeriod", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "timeEndPeriod", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+
+    d.Register("winmm.dll", "joyGetNumDevs", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        auto* inp = ctx.GetEmulator().InputBackend();
+        uint32_t cnt = inp ? inp->GetGamepadCount() : 1;
+        return std::max<uint32_t>(cnt, 1);
+    });
+
+    d.Register("winmm.dll", "joyGetDevCapsA", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t pjc = ctx.Arg(1);
+        uint32_t cbjc = static_cast<uint32_t>(ctx.Arg(2));
+        if (!pjc || cbjc < 404) return 165;  // MMSYSERR_INVALPARAM
+        ctx.Memory().ZeroFill(pjc, cbjc);
+        ctx.Memory().WriteU16(pjc + 0, 0x045EU);  // wMid
+        ctx.Memory().WriteU16(pjc + 2, 0x028EU);  // wPid
+        ctx.Memory().WriteCString(pjc + 4, "AetherWin Virtual Gamepad");
+        ctx.Memory().WriteU32(pjc + 36, 0);       // wXmin
+        ctx.Memory().WriteU32(pjc + 40, 65535);   // wXmax
+        ctx.Memory().WriteU32(pjc + 44, 0);       // wYmin
+        ctx.Memory().WriteU32(pjc + 48, 65535);   // wYmax
+        ctx.Memory().WriteU32(pjc + 52, 0);       // wZmin
+        ctx.Memory().WriteU32(pjc + 56, 65535);   // wZmax
+        ctx.Memory().WriteU32(pjc + 60, 16);      // wNumButtons
+        ctx.Memory().WriteU32(pjc + 64, 1);       // wPeriodMin
+        ctx.Memory().WriteU32(pjc + 68, 1000);    // wPeriodMax
+        ctx.Memory().WriteU32(pjc + 388, 0x0013); // wCaps (HASZ | HASPOV | POV4DIR)
+        ctx.Memory().WriteU32(pjc + 392, 6);      // wMaxAxes
+        ctx.Memory().WriteU32(pjc + 396, 4);      // wNumAxes
+        ctx.Memory().WriteU32(pjc + 400, 32);     // wMaxButtons
+        return 0;
+    });
+
+    d.Register("winmm.dll", "joyGetDevCapsW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint64_t pjc = ctx.Arg(1);
+        uint32_t cbjc = static_cast<uint32_t>(ctx.Arg(2));
+        if (!pjc || cbjc < 404) return 165;
+        ctx.Memory().ZeroFill(pjc, cbjc);
+        ctx.Memory().WriteU16(pjc + 0, 0x045EU);
+        ctx.Memory().WriteU16(pjc + 2, 0x028EU);
+        ctx.Memory().WriteWString(pjc + 4, u"AetherWin Virtual Gamepad");
+        ctx.Memory().WriteU32(pjc + 68, 0);
+        ctx.Memory().WriteU32(pjc + 72, 65535);
+        ctx.Memory().WriteU32(pjc + 76, 0);
+        ctx.Memory().WriteU32(pjc + 80, 65535);
+        ctx.Memory().WriteU32(pjc + 92, 16);
+        return 0;
+    });
+
+    d.Register("winmm.dll", "joyGetPos", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t joy_id = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t pji = ctx.Arg(1);
+        if (!pji) return 165;
+        auto* inp = ctx.GetEmulator().InputBackend();
+        GamepadState gp{};
+        if (!inp || !inp->GetGamepadState(joy_id, gp)) {
+            return 167;  // JOYERR_UNPLUGGED
+        }
+        ctx.Memory().WriteU32(pji + 0, FloatAxisToU16(gp.left_x));
+        ctx.Memory().WriteU32(pji + 4, FloatAxisToU16(-gp.left_y));
+        ctx.Memory().WriteU32(pji + 8, 32767);
+        ctx.Memory().WriteU32(pji + 12, MapXInputToJoyButtons(gp.buttons));
+        return 0;
+    });
+
+    d.Register("winmm.dll", "joyGetPosEx", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t joy_id = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t pji = ctx.Arg(1);
+        if (!pji) return 165;
+        auto* inp = ctx.GetEmulator().InputBackend();
+        GamepadState gp{};
+        if (!inp || !inp->GetGamepadState(joy_id, gp)) {
+            return 167;  // JOYERR_UNPLUGGED
+        }
+        // JOYINFOEX: dwSize(0), dwFlags(4), dwXpos(8), dwYpos(12), dwZpos(16),
+        // dwRpos(20), dwUpos(24), dwVpos(28), dwButtons(32), dwButtonNumber(36), dwPOV(40)
+        uint32_t btns = MapXInputToJoyButtons(gp.buttons);
+        ctx.Memory().WriteU32(pji + 8, FloatAxisToU16(gp.left_x));
+        ctx.Memory().WriteU32(pji + 12, FloatAxisToU16(-gp.left_y));
+        ctx.Memory().WriteU32(pji + 16, static_cast<uint32_t>(gp.left_trigger * 65535.0f));
+        ctx.Memory().WriteU32(pji + 20, FloatAxisToU16(gp.right_x));
+        ctx.Memory().WriteU32(pji + 24, FloatAxisToU16(-gp.right_y));
+        ctx.Memory().WriteU32(pji + 28, static_cast<uint32_t>(gp.right_trigger * 65535.0f));
+        ctx.Memory().WriteU32(pji + 32, btns);
+        ctx.Memory().WriteU32(pji + 36, 0);
+        ctx.Memory().WriteU32(pji + 40, MapDpadToPov(gp.buttons));
+        return 0;
+    });
+}
+
+}  // namespace aetherwin::hle

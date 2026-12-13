@@ -1,0 +1,459 @@
+#include "aetherwin/hle/d3d_common.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include "aetherwin/emulator.hpp"
+#include "aetherwin/hle/dsound.hpp"
+
+namespace aetherwin::hle {
+
+namespace {
+
+std::array<float, 16> IdentityMatrix() {
+    return {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+}
+
+std::array<float, 16> MulMatrix(const std::array<float, 16>& a, const std::array<float, 16>& b) {
+    std::array<float, 16> r{};
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                sum += a[row * 4 + k] * b[k * 4 + col];
+            }
+            r[row * 4 + col] = sum;
+        }
+    }
+    return r;
+}
+
+float ReadF32(const MemoryManager& mem, uint64_t addr) {
+    uint32_t bits = mem.ReadU32(addr);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+}  // namespace
+
+D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
+    : emu_(emu), vp_w_(width), vp_h_(height) {
+    world_mat_ = IdentityMatrix();
+    view_mat_ = IdentityMatrix();
+    proj_mat_ = IdentityMatrix();
+    render_states_[kD3dRsAlphaBlendEnable] = 0;
+    render_states_[kD3dRsSrcBlend] = 5;   // D3DBLEND_SRCALPHA
+    render_states_[kD3dRsDestBlend] = 6;  // D3DBLEND_INVSRCALPHA
+    render_states_[kD3dRsZEnable] = 1;
+    render_states_[kD3dRsZWriteEnable] = 1;
+    if (auto* rb = emu_.RenderBackend()) {
+        rb->Init(width, height);
+    }
+}
+
+void D3DDeviceState::SetRenderState(uint32_t state, uint32_t value) {
+    render_states_[state] = value;
+}
+
+uint32_t D3DDeviceState::GetRenderState(uint32_t state) const {
+    auto it = render_states_.find(state);
+    return (it != render_states_.end()) ? it->second : 0;
+}
+
+void D3DDeviceState::SetTextureStageState(uint32_t /*stage*/, uint32_t /*type*/, uint32_t /*value*/) {
+}
+
+void D3DDeviceState::SetTexture(uint32_t stage, std::shared_ptr<D3DTextureImpl> tex) {
+    if (stage < bound_textures_.size()) {
+        bound_textures_[stage] = std::move(tex);
+    }
+}
+
+std::shared_ptr<D3DTextureImpl> D3DDeviceState::GetTexture(uint32_t stage) const {
+    if (stage < bound_textures_.size()) {
+        return bound_textures_[stage];
+    }
+    return nullptr;
+}
+
+void D3DDeviceState::SetTransform(uint32_t state, const std::array<float, 16>& mat) {
+    if (state == 2) view_mat_ = mat;         // D3DTS_VIEW
+    else if (state == 3) proj_mat_ = mat;    // D3DTS_PROJECTION
+    else if (state >= 256 || state == 0) world_mat_ = mat;  // D3DTS_WORLD
+}
+
+std::array<float, 16> D3DDeviceState::GetTransform(uint32_t state) const {
+    if (state == 2) return view_mat_;
+    if (state == 3) return proj_mat_;
+    return world_mat_;
+}
+
+void D3DDeviceState::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    vp_x_ = x;
+    vp_y_ = y;
+    vp_w_ = std::max<uint32_t>(1, w);
+    vp_h_ = std::max<uint32_t>(1, h);
+}
+
+void D3DDeviceState::SetStreamSource(uint32_t stream, std::shared_ptr<D3DBufferImpl> vb,
+                                     uint32_t offset, uint32_t stride) {
+    if (stream < streams_.size()) {
+        streams_[stream] = StreamSourceBinding{std::move(vb), offset, stride};
+    }
+}
+
+void D3DDeviceState::SetIndices(std::shared_ptr<D3DBufferImpl> ib, uint32_t base_vertex_index) {
+    bound_ib_ = std::move(ib);
+    ib_base_vertex_ = static_cast<int32_t>(base_vertex_index);
+}
+
+void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z) {
+    if (auto* rb = emu_.RenderBackend()) {
+        rb->BeginFrame(flags, argb, z);
+        frame_begun_ = true;
+    }
+}
+
+void D3DDeviceState::BeginScene() {
+    if (!frame_begun_) {
+        if (auto* rb = emu_.RenderBackend()) {
+            rb->BeginFrame(1, 0xFF000000U, 1.0f);
+        }
+        frame_begun_ = true;
+    }
+}
+
+void D3DDeviceState::EndScene() {
+}
+
+void D3DDeviceState::Present() {
+    if (auto* rb = emu_.RenderBackend()) {
+        rb->EndFrameAndPresent();
+    }
+    frame_begun_ = false;
+    PumpDirectSoundFrame(emu_, 735);  // ~44100Hz / 60fps
+    emu_.AdvanceVirtualClockMs(16);
+    emu_.NotifyFrameBoundary();
+}
+
+BlendMode D3DDeviceState::ResolveBlendMode() const {
+    if (GetRenderState(kD3dRsAlphaBlendEnable) == 0) {
+        return BlendMode::Opaque;
+    }
+    uint32_t src = GetRenderState(kD3dRsSrcBlend);
+    uint32_t dst = GetRenderState(kD3dRsDestBlend);
+    // D3DBLEND_ONE = 2, D3DBLEND_SRCALPHA = 5, D3DBLEND_INVSRCALPHA = 6, D3DBLEND_DESTCOLOR = 9, D3DBLEND_ZERO = 1
+    if (src == 5 && dst == 2) {
+        return BlendMode::Additive;
+    }
+    if ((src == 9 && dst == 1) || (src == 1 && dst == 3)) {
+        return BlendMode::Multiply;
+    }
+    return BlendMode::AlphaBlend;
+}
+
+std::array<float, 16> D3DDeviceState::ComputeMvp() const {
+    return MulMatrix(MulMatrix(world_mat_, view_mat_), proj_mat_);
+}
+
+uint32_t D3DDeviceState::ComputeVertexCount(uint32_t prim_type, uint32_t prim_count) {
+    switch (prim_type) {
+        case 1: return prim_count;          // POINTLIST
+        case 2: return prim_count * 2;      // LINELIST
+        case 3: return prim_count + 1;      // LINESTRIP
+        case 4: return prim_count * 3;      // TRIANGLELIST
+        case 5: return prim_count + 2;      // TRIANGLESTRIP
+        case 6: return prim_count + 2;      // TRIANGLEFAN
+        default: return prim_count * 3;
+    }
+}
+
+uint32_t D3DDeviceState::ComputeFvfStride(uint32_t fvf) {
+    uint32_t stride = 0;
+    if (fvf & kD3dFvfXyzRhw) stride += 16;
+    else if (fvf & kD3dFvfXyz) stride += 12;
+    if (fvf & kD3dFvfNormal) stride += 12;
+    if (fvf & kD3dFvfPsize) stride += 4;
+    if (fvf & kD3dFvfDiffuse) stride += 4;
+    if (fvf & kD3dFvfSpecular) stride += 4;
+    uint32_t tex_count = (fvf & kD3dFvfTexCountMask) >> kD3dFvfTexCountShift;
+    stride += tex_count * 8;
+    return stride;
+}
+
+void D3DDeviceState::ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, uint32_t stride,
+                                   std::vector<MetalVertex>& out_verts, bool& out_is_rhw) const {
+    out_verts.clear();
+    out_verts.reserve(count);
+    out_is_rhw = (fvf & kD3dFvfXyzRhw) != 0;
+    uint32_t actual_stride = (stride != 0) ? stride : ComputeFvfStride(fvf);
+    if (actual_stride == 0) actual_stride = 24;
+
+    const auto& mem = emu_.Memory();
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t base = addr + static_cast<uint64_t>(i) * actual_stride;
+        uint64_t off = 0;
+        MetalVertex v{};
+        if (out_is_rhw) {
+            v.pos[0] = ReadF32(mem, base + 0);
+            v.pos[1] = ReadF32(mem, base + 4);
+            v.pos[2] = ReadF32(mem, base + 8);
+            v.pos[3] = ReadF32(mem, base + 12);
+            off += 16;
+        } else if (fvf & kD3dFvfXyz) {
+            v.pos[0] = ReadF32(mem, base + 0);
+            v.pos[1] = ReadF32(mem, base + 4);
+            v.pos[2] = ReadF32(mem, base + 8);
+            v.pos[3] = 1.0f;
+            off += 12;
+        }
+        if (fvf & kD3dFvfNormal) off += 12;
+        if (fvf & kD3dFvfPsize) off += 4;
+        if (fvf & kD3dFvfDiffuse) {
+            uint32_t argb = mem.ReadU32(base + off);
+            // D3DCOLOR is 0xAARRGGBB -> little-endian [B, G, R, A]
+            v.color[0] = static_cast<float>((argb >> 16) & 0xFFU) / 255.0f;  // R
+            v.color[1] = static_cast<float>((argb >> 8) & 0xFFU) / 255.0f;   // G
+            v.color[2] = static_cast<float>(argb & 0xFFU) / 255.0f;          // B
+            v.color[3] = static_cast<float>((argb >> 24) & 0xFFU) / 255.0f;  // A
+            off += 4;
+        } else {
+            v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
+        }
+        if (fvf & kD3dFvfSpecular) off += 4;
+        uint32_t tex_count = (fvf & kD3dFvfTexCountMask) >> kD3dFvfTexCountShift;
+        if (tex_count > 0) {
+            v.uv[0] = ReadF32(mem, base + off);
+            v.uv[1] = ReadF32(mem, base + off + 4);
+        }
+        out_verts.push_back(v);
+    }
+}
+
+void D3DDeviceState::ExpandTrianglesIfNeeded(uint32_t prim_type, const std::vector<MetalVertex>& verts,
+                                             const std::vector<uint16_t>& raw_indices,
+                                             D3DDrawCommand& out_cmd) const {
+    out_cmd.vertices = verts;
+    if (!raw_indices.empty() && prim_type == 4) {
+        out_cmd.indices = raw_indices;
+        out_cmd.primitive_type = D3DPrimitiveKind::TriangleList;
+        return;
+    }
+    if (prim_type == 5 && verts.size() >= 3) {
+        // TRIANGLESTRIP -> TRIANGLELIST
+        out_cmd.primitive_type = D3DPrimitiveKind::TriangleList;
+        for (size_t i = 0; i + 2 < verts.size(); ++i) {
+            uint16_t i0 = raw_indices.empty() ? static_cast<uint16_t>(i) : raw_indices[i];
+            uint16_t i1 = raw_indices.empty() ? static_cast<uint16_t>(i + 1) : raw_indices[i + 1];
+            uint16_t i2 = raw_indices.empty() ? static_cast<uint16_t>(i + 2) : raw_indices[i + 2];
+            if ((i & 1) == 0) {
+                out_cmd.indices.push_back(i0);
+                out_cmd.indices.push_back(i1);
+                out_cmd.indices.push_back(i2);
+            } else {
+                out_cmd.indices.push_back(i1);
+                out_cmd.indices.push_back(i0);
+                out_cmd.indices.push_back(i2);
+            }
+        }
+        return;
+    }
+    if (prim_type == 6 && verts.size() >= 3) {
+        // TRIANGLEFAN -> TRIANGLELIST
+        out_cmd.primitive_type = D3DPrimitiveKind::TriangleList;
+        uint16_t root = raw_indices.empty() ? 0 : raw_indices[0];
+        for (size_t i = 1; i + 1 < verts.size(); ++i) {
+            uint16_t i1 = raw_indices.empty() ? static_cast<uint16_t>(i) : raw_indices[i];
+            uint16_t i2 = raw_indices.empty() ? static_cast<uint16_t>(i + 1) : raw_indices[i + 1];
+            out_cmd.indices.push_back(root);
+            out_cmd.indices.push_back(i1);
+            out_cmd.indices.push_back(i2);
+        }
+        return;
+    }
+    out_cmd.primitive_type = static_cast<D3DPrimitiveKind>(prim_type);
+    out_cmd.indices = raw_indices;
+}
+
+void D3DDeviceState::DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count) {
+    auto* rb = emu_.RenderBackend();
+    const auto& s0 = streams_[0];
+    if (!rb || !s0.vb || s0.vb->guest_buf == 0) return;
+
+    uint32_t fvf = (current_fvf_ != 0) ? current_fvf_ : s0.vb->fvf;
+    uint32_t stride = (s0.stride != 0) ? s0.stride : ComputeFvfStride(fvf);
+    uint32_t vcount = ComputeVertexCount(prim_type, prim_count);
+    uint64_t addr = s0.vb->guest_buf + s0.offset_bytes + static_cast<uint64_t>(start_vertex) * stride;
+
+    D3DDrawCommand cmd;
+    std::vector<MetalVertex> verts;
+    ParseVertices(fvf, addr, vcount, stride, verts, cmd.is_2d_rhw);
+    ExpandTrianglesIfNeeded(prim_type, verts, {}, cmd);
+
+    cmd.blend_mode = ResolveBlendMode();
+    cmd.texture = bound_textures_[0] ? bound_textures_[0]->backend_handle : 0;
+    cmd.alpha_test_enable = GetRenderState(kD3dRsAlphaTestEnable) != 0;
+    cmd.alpha_ref = static_cast<float>(GetRenderState(kD3dRsAlphaRef) & 0xFFU) / 255.0f;
+    cmd.z_enable = GetRenderState(kD3dRsZEnable) != 0;
+    cmd.z_write_enable = GetRenderState(kD3dRsZWriteEnable) != 0;
+    cmd.fog_enable = GetRenderState(kD3dRsFogEnable) != 0;
+    cmd.fog_color = GetRenderState(kD3dRsFogColor);
+    cmd.viewport_x = vp_x_;
+    cmd.viewport_y = vp_y_;
+    cmd.viewport_width = vp_w_;
+    cmd.viewport_height = vp_h_;
+    cmd.mvp = ComputeMvp();
+    rb->SubmitDrawCommand(cmd);
+}
+
+void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t /*min_idx*/,
+                                          uint32_t num_verts, uint32_t start_idx, uint32_t prim_count) {
+    auto* rb = emu_.RenderBackend();
+    const auto& s0 = streams_[0];
+    if (!rb || !s0.vb || !bound_ib_ || s0.vb->guest_buf == 0 || bound_ib_->guest_buf == 0) return;
+
+    uint32_t fvf = (current_fvf_ != 0) ? current_fvf_ : s0.vb->fvf;
+    uint32_t stride = (s0.stride != 0) ? s0.stride : ComputeFvfStride(fvf);
+    uint32_t icount = ComputeVertexCount(prim_type, prim_count);
+    size_t idx_sz = (bound_ib_->format == 102) ? 4 : 2;  // D3DFMT_INDEX32=102, INDEX16=101
+
+    std::vector<uint16_t> indices(icount);
+    for (uint32_t i = 0; i < icount; ++i) {
+        uint64_t p = bound_ib_->guest_buf + static_cast<uint64_t>(start_idx + i) * idx_sz;
+        uint32_t v = (idx_sz == 4) ? emu_.Memory().ReadU32(p) : emu_.Memory().ReadU16(p);
+        indices[i] = static_cast<uint16_t>(v);
+    }
+
+    int64_t v_base = static_cast<int64_t>(s0.vb->guest_buf) + s0.offset_bytes +
+                     static_cast<int64_t>(base_vertex_idx) * stride;
+    D3DDrawCommand cmd;
+    std::vector<MetalVertex> verts;
+    ParseVertices(fvf, static_cast<uint64_t>(std::max<int64_t>(0, v_base)), num_verts, stride, verts, cmd.is_2d_rhw);
+    ExpandTrianglesIfNeeded(prim_type, verts, indices, cmd);
+
+    cmd.blend_mode = ResolveBlendMode();
+    cmd.texture = bound_textures_[0] ? bound_textures_[0]->backend_handle : 0;
+    cmd.alpha_test_enable = GetRenderState(kD3dRsAlphaTestEnable) != 0;
+    cmd.alpha_ref = static_cast<float>(GetRenderState(kD3dRsAlphaRef) & 0xFFU) / 255.0f;
+    cmd.viewport_x = vp_x_;
+    cmd.viewport_y = vp_y_;
+    cmd.viewport_width = vp_w_;
+    cmd.viewport_height = vp_h_;
+    cmd.mvp = ComputeMvp();
+    rb->SubmitDrawCommand(cmd);
+}
+
+void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
+                                     uint64_t vertex_data_ptr, uint32_t stride) {
+    auto* rb = emu_.RenderBackend();
+    if (!rb || vertex_data_ptr == 0) return;
+
+    uint32_t vcount = ComputeVertexCount(prim_type, prim_count);
+    D3DDrawCommand cmd;
+    std::vector<MetalVertex> verts;
+    ParseVertices(current_fvf_, vertex_data_ptr, vcount, stride, verts, cmd.is_2d_rhw);
+    ExpandTrianglesIfNeeded(prim_type, verts, {}, cmd);
+
+    cmd.blend_mode = ResolveBlendMode();
+    cmd.texture = bound_textures_[0] ? bound_textures_[0]->backend_handle : 0;
+    cmd.alpha_test_enable = GetRenderState(kD3dRsAlphaTestEnable) != 0;
+    cmd.alpha_ref = static_cast<float>(GetRenderState(kD3dRsAlphaRef) & 0xFFU) / 255.0f;
+    cmd.z_enable = GetRenderState(kD3dRsZEnable) != 0;
+    cmd.z_write_enable = GetRenderState(kD3dRsZWriteEnable) != 0;
+    cmd.fog_enable = GetRenderState(kD3dRsFogEnable) != 0;
+    cmd.fog_color = GetRenderState(kD3dRsFogColor);
+    cmd.viewport_x = vp_x_;
+    cmd.viewport_y = vp_y_;
+    cmd.viewport_width = vp_w_;
+    cmd.viewport_height = vp_h_;
+    cmd.mvp = ComputeMvp();
+    rb->SubmitDrawCommand(cmd);
+}
+
+void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_idx*/, uint32_t num_verts,
+                                            uint32_t prim_count, uint64_t index_data_ptr, uint32_t index_fmt,
+                                            uint64_t vertex_data_ptr, uint32_t stride) {
+    auto* rb = emu_.RenderBackend();
+    if (!rb || !vertex_data_ptr || !index_data_ptr) return;
+
+    uint32_t icount = ComputeVertexCount(prim_type, prim_count);
+    size_t idx_sz = (index_fmt == 102) ? 4 : 2;
+    std::vector<uint16_t> indices(icount);
+    for (uint32_t i = 0; i < icount; ++i) {
+        uint64_t p = index_data_ptr + static_cast<uint64_t>(i) * idx_sz;
+        indices[i] = static_cast<uint16_t>((idx_sz == 4) ? emu_.Memory().ReadU32(p) : emu_.Memory().ReadU16(p));
+    }
+
+    D3DDrawCommand cmd;
+    std::vector<MetalVertex> verts;
+    ParseVertices(current_fvf_, vertex_data_ptr, num_verts, stride, verts, cmd.is_2d_rhw);
+    ExpandTrianglesIfNeeded(prim_type, verts, indices, cmd);
+
+    cmd.blend_mode = ResolveBlendMode();
+    cmd.texture = bound_textures_[0] ? bound_textures_[0]->backend_handle : 0;
+    cmd.alpha_test_enable = GetRenderState(kD3dRsAlphaTestEnable) != 0;
+    cmd.alpha_ref = static_cast<float>(GetRenderState(kD3dRsAlphaRef) & 0xFFU) / 255.0f;
+    cmd.viewport_x = vp_x_;
+    cmd.viewport_y = vp_y_;
+    cmd.viewport_width = vp_w_;
+    cmd.viewport_height = vp_h_;
+    cmd.mvp = ComputeMvp();
+    rb->SubmitDrawCommand(cmd);
+}
+
+void D3DDeviceState::ConvertTextureToRgba8888(uint32_t d3dfmt, const uint8_t* src, uint32_t pitch,
+                                              uint32_t w, uint32_t h, std::vector<uint8_t>& out_rgba) {
+    out_rgba.resize(static_cast<size_t>(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = src + static_cast<size_t>(y) * pitch;
+        uint8_t* dst = out_rgba.data() + static_cast<size_t>(y) * w * 4;
+        for (uint32_t x = 0; x < w; ++x) {
+            if (d3dfmt == kD3dFmtA8R8G8B8 || d3dfmt == kD3dFmtX8R8G8B8) {
+                uint8_t b = row[x * 4 + 0];
+                uint8_t g = row[x * 4 + 1];
+                uint8_t r = row[x * 4 + 2];
+                uint8_t a = (d3dfmt == kD3dFmtX8R8G8B8) ? 255 : row[x * 4 + 3];
+                dst[x * 4 + 0] = r;
+                dst[x * 4 + 1] = g;
+                dst[x * 4 + 2] = b;
+                dst[x * 4 + 3] = a;
+            } else if (d3dfmt == kD3dFmtA4R4G4B4) {
+                uint16_t p = static_cast<uint16_t>(row[x * 2] | (row[x * 2 + 1] << 8));
+                dst[x * 4 + 0] = static_cast<uint8_t>(((p >> 8) & 0xF) * 17);
+                dst[x * 4 + 1] = static_cast<uint8_t>(((p >> 4) & 0xF) * 17);
+                dst[x * 4 + 2] = static_cast<uint8_t>((p & 0xF) * 17);
+                dst[x * 4 + 3] = static_cast<uint8_t>(((p >> 12) & 0xF) * 17);
+            } else if (d3dfmt == kD3dFmtA1R5G5B5 || d3dfmt == kD3dFmtX1R5G5B5) {
+                uint16_t p = static_cast<uint16_t>(row[x * 2] | (row[x * 2 + 1] << 8));
+                dst[x * 4 + 0] = static_cast<uint8_t>((((p >> 10) & 0x1F) * 255) / 31);
+                dst[x * 4 + 1] = static_cast<uint8_t>((((p >> 5) & 0x1F) * 255) / 31);
+                dst[x * 4 + 2] = static_cast<uint8_t>(((p & 0x1F) * 255) / 31);
+                dst[x * 4 + 3] = (d3dfmt == kD3dFmtX1R5G5B5) ? 255 : ((p & 0x8000U) ? 255 : 0);
+            } else if (d3dfmt == kD3dFmtR5G6B5) {
+                uint16_t p = static_cast<uint16_t>(row[x * 2] | (row[x * 2 + 1] << 8));
+                dst[x * 4 + 0] = static_cast<uint8_t>((((p >> 11) & 0x1F) * 255) / 31);
+                dst[x * 4 + 1] = static_cast<uint8_t>((((p >> 5) & 0x3F) * 255) / 63);
+                dst[x * 4 + 2] = static_cast<uint8_t>(((p & 0x1F) * 255) / 31);
+                dst[x * 4 + 3] = 255;
+            } else if (d3dfmt == kD3dFmtR8G8B8) {
+                dst[x * 4 + 0] = row[x * 3 + 2];
+                dst[x * 4 + 1] = row[x * 3 + 1];
+                dst[x * 4 + 2] = row[x * 3 + 0];
+                dst[x * 4 + 3] = 255;
+            } else {
+                dst[x * 4 + 0] = row[x * 4 + 2];
+                dst[x * 4 + 1] = row[x * 4 + 1];
+                dst[x * 4 + 2] = row[x * 4 + 0];
+                dst[x * 4 + 3] = row[x * 4 + 3];
+            }
+        }
+    }
+}
+
+}  // namespace aetherwin::hle

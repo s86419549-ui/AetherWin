@@ -1,0 +1,53 @@
+param(
+    [string]$OutDir = "$PSScriptRoot\bin"
+)
+
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$vcvars = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvarsall.bat"
+if (-not (Test-Path $vcvars)) {
+    throw "vcvarsall.bat not found at $vcvars"
+}
+
+function Build-WithArch {
+    param([string]$Arch, [string]$CmdArgs)
+    $tmpBat = Join-Path $OutDir "_build_$Arch.bat"
+    @"
+@echo off
+call "$vcvars" $Arch >nul
+if errorlevel 1 exit /b 1
+$CmdArgs
+if errorlevel 1 exit /b 1
+"@ | Set-Content -Encoding ASCII $tmpBat
+    & cmd.exe /c $tmpBat
+    $rc = $LASTEXITCODE
+    Remove-Item $tmpBat -ErrorAction SilentlyContinue
+    if ($rc -ne 0) {
+        throw "Build failed for $Arch with exit code $rc"
+    }
+}
+
+$fixturesDir = "$PSScriptRoot\fixtures"
+
+# M1: hello_cli x86 & x64
+if (Test-Path "$fixturesDir\hello_cli.c") {
+    Write-Output "Building hello_cli_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MD /Fe:`"$OutDir\hello_cli_x86.exe`" /Fo:`"$OutDir\hello_cli_x86.obj`" `"$fixturesDir\hello_cli.c`" kernel32.lib"
+    Write-Output "Building hello_cli_x64.exe..."
+    Build-WithArch "x64" "cl /nologo /O2 /MD /Fe:`"$OutDir\hello_cli_x64.exe`" /Fo:`"$OutDir\hello_cli_x64.obj`" `"$fixturesDir\hello_cli.c`" kernel32.lib"
+}
+
+# M2: gdi_window x86
+if (Test-Path "$fixturesDir\gdi_window.c") {
+    Write-Output "Building gdi_window_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MD /Fe:`"$OutDir\gdi_window_x86.exe`" /Fo:`"$OutDir\gdi_window_x86.obj`" `"$fixturesDir\gdi_window.c`" user32.lib gdi32.lib kernel32.lib"
+}
+
+# M3: mini_danmaku_d3d9 x86
+if (Test-Path "$fixturesDir\mini_danmaku_d3d9.c") {
+    Write-Output "Building mini_danmaku_d3d9_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MD /Fe:`"$OutDir\mini_danmaku_d3d9_x86.exe`" /Fo:`"$OutDir\mini_danmaku_d3d9_x86.obj`" `"$fixturesDir\mini_danmaku_d3d9.c`" user32.lib gdi32.lib kernel32.lib d3d9.lib dsound.lib dinput8.lib dxguid.lib xinput.lib winmm.lib"
+}
+
+Write-Output "Fixture build complete in $OutDir"

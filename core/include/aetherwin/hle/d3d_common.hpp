@@ -1,0 +1,147 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include "aetherwin/backends.hpp"
+
+namespace aetherwin {
+
+class Emulator;
+
+namespace hle {
+
+// D3D FVF flags
+constexpr uint32_t kD3dFvfXyz = 0x0002U;
+constexpr uint32_t kD3dFvfXyzRhw = 0x0004U;
+constexpr uint32_t kD3dFvfNormal = 0x0010U;
+constexpr uint32_t kD3dFvfPsize = 0x0020U;
+constexpr uint32_t kD3dFvfDiffuse = 0x0040U;
+constexpr uint32_t kD3dFvfSpecular = 0x0080U;
+constexpr uint32_t kD3dFvfTexCountMask = 0x0F00U;
+constexpr uint32_t kD3dFvfTexCountShift = 8U;
+
+// D3DFORMAT constants
+constexpr uint32_t kD3dFmtR8G8B8 = 20;
+constexpr uint32_t kD3dFmtA8R8G8B8 = 21;
+constexpr uint32_t kD3dFmtX8R8G8B8 = 22;
+constexpr uint32_t kD3dFmtR5G6B5 = 23;
+constexpr uint32_t kD3dFmtX1R5G5B5 = 24;
+constexpr uint32_t kD3dFmtA1R5G5B5 = 25;
+constexpr uint32_t kD3dFmtA4R4G4B4 = 26;
+
+// D3DRENDERSTATETYPE constants
+constexpr uint32_t kD3dRsZEnable = 7;
+constexpr uint32_t kD3dRsZWriteEnable = 14;
+constexpr uint32_t kD3dRsAlphaTestEnable = 15;
+constexpr uint32_t kD3dRsSrcBlend = 19;
+constexpr uint32_t kD3dRsDestBlend = 20;
+constexpr uint32_t kD3dRsAlphaRef = 24;
+constexpr uint32_t kD3dRsAlphaBlendEnable = 27;
+constexpr uint32_t kD3dRsFogEnable = 28;
+constexpr uint32_t kD3dRsFogColor = 34;
+constexpr uint32_t kD3dRsFogStart = 36;
+constexpr uint32_t kD3dRsFogEnd = 37;
+
+struct D3DTextureImpl {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t format = kD3dFmtA8R8G8B8;
+    uint32_t pitch = 0;
+    uint64_t guest_lock_buf = 0;
+    TextureHandle backend_handle = 0;
+    bool locked = false;
+};
+
+struct D3DBufferImpl {
+    uint32_t length = 0;
+    uint32_t fvf = 0;
+    uint32_t format = 101;  // D3DFMT_INDEX16
+    uint64_t guest_buf = 0;
+};
+
+struct D3DSurfaceImpl {
+    uint32_t width = 640;
+    uint32_t height = 480;
+    uint32_t format = kD3dFmtA8R8G8B8;
+    std::shared_ptr<D3DTextureImpl> parent_tex;
+};
+
+struct StreamSourceBinding {
+    std::shared_ptr<D3DBufferImpl> vb;
+    uint32_t offset_bytes = 0;
+    uint32_t stride = 0;
+};
+
+class D3DDeviceState {
+public:
+    explicit D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height);
+
+    void SetRenderState(uint32_t state, uint32_t value);
+    uint32_t GetRenderState(uint32_t state) const;
+
+    void SetTextureStageState(uint32_t stage, uint32_t type, uint32_t value);
+    void SetTexture(uint32_t stage, std::shared_ptr<D3DTextureImpl> tex);
+    std::shared_ptr<D3DTextureImpl> GetTexture(uint32_t stage) const;
+
+    void SetFVF(uint32_t fvf) { current_fvf_ = fvf; }
+    uint32_t GetFVF() const { return current_fvf_; }
+
+    void SetTransform(uint32_t state, const std::array<float, 16>& mat);
+    std::array<float, 16> GetTransform(uint32_t state) const;
+
+    void SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void SetStreamSource(uint32_t stream, std::shared_ptr<D3DBufferImpl> vb, uint32_t offset, uint32_t stride);
+    void SetIndices(std::shared_ptr<D3DBufferImpl> ib, uint32_t base_vertex_index = 0);
+
+    void Clear(uint32_t flags, uint32_t argb, float z);
+    void BeginScene();
+    void EndScene();
+    void Present();
+
+    void DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count);
+    void DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t min_idx,
+                              uint32_t num_verts, uint32_t start_idx, uint32_t prim_count);
+    void DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count, uint64_t vertex_data_ptr, uint32_t stride);
+    void DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t min_idx, uint32_t num_verts, uint32_t prim_count,
+                                uint64_t index_data_ptr, uint32_t index_fmt,
+                                uint64_t vertex_data_ptr, uint32_t stride);
+
+    static uint32_t ComputeVertexCount(uint32_t prim_type, uint32_t prim_count);
+    static uint32_t ComputeFvfStride(uint32_t fvf);
+    static void ConvertTextureToRgba8888(uint32_t d3dfmt, const uint8_t* src, uint32_t pitch,
+                                         uint32_t w, uint32_t h, std::vector<uint8_t>& out_rgba);
+
+private:
+    BlendMode ResolveBlendMode() const;
+    std::array<float, 16> ComputeMvp() const;
+    void ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, uint32_t stride,
+                       std::vector<MetalVertex>& out_verts, bool& out_is_rhw) const;
+    void ExpandTrianglesIfNeeded(uint32_t prim_type, const std::vector<MetalVertex>& verts,
+                                 const std::vector<uint16_t>& raw_indices,
+                                 D3DDrawCommand& out_cmd) const;
+
+    Emulator& emu_;
+    uint32_t vp_x_ = 0;
+    uint32_t vp_y_ = 0;
+    uint32_t vp_w_ = 640;
+    uint32_t vp_h_ = 480;
+    uint32_t current_fvf_ = 0;
+    bool frame_begun_ = false;
+
+    std::unordered_map<uint32_t, uint32_t> render_states_;
+    std::array<std::shared_ptr<D3DTextureImpl>, 8> bound_textures_{};
+    std::array<StreamSourceBinding, 4> streams_{};
+    std::shared_ptr<D3DBufferImpl> bound_ib_;
+    int32_t ib_base_vertex_ = 0;
+
+    std::array<float, 16> world_mat_{};
+    std::array<float, 16> view_mat_{};
+    std::array<float, 16> proj_mat_{};
+};
+
+}  // namespace hle
+}  // namespace aetherwin

@@ -1,0 +1,121 @@
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+namespace aetherwin {
+
+using TextureHandle = uint32_t;
+
+enum class BlendMode : uint8_t {
+    Opaque = 0,
+    AlphaBlend = 1,
+    Additive = 2,
+    Multiply = 3,
+};
+
+enum class D3DPrimitiveKind : uint8_t {
+    PointList = 1,
+    LineList = 2,
+    LineStrip = 3,
+    TriangleList = 4,
+    TriangleStrip = 5,
+    TriangleFan = 6,
+};
+
+struct MetalVertex {
+    float pos[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    float uv[2] = {0.0f, 0.0f};
+};
+
+struct D3DDrawCommand {
+    std::vector<MetalVertex> vertices;
+    std::vector<uint16_t> indices;
+    D3DPrimitiveKind primitive_type = D3DPrimitiveKind::TriangleList;
+    bool is_2d_rhw = true;
+    BlendMode blend_mode = BlendMode::Opaque;
+    TextureHandle texture = 0;
+    bool alpha_test_enable = false;
+    float alpha_ref = 0.0f;
+    bool z_enable = false;
+    bool z_write_enable = false;
+    bool fog_enable = false;
+    uint32_t fog_color = 0;
+    float fog_start = 0.0f;
+    float fog_end = 1.0f;
+    uint32_t viewport_x = 0;
+    uint32_t viewport_y = 0;
+    uint32_t viewport_width = 640;
+    uint32_t viewport_height = 480;
+    std::array<float, 16> mvp = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+};
+
+class IRenderBackend {
+public:
+    virtual ~IRenderBackend() = default;
+
+    virtual bool Init(uint32_t width, uint32_t height) = 0;
+    virtual void PresentFramebuffer(const uint8_t* rgba, uint32_t width, uint32_t height) = 0;
+
+    virtual TextureHandle CreateTexture(uint32_t width, uint32_t height) = 0;
+    virtual void UpdateTexture(TextureHandle handle, const uint8_t* rgba, uint32_t width, uint32_t height) = 0;
+    virtual void DestroyTexture(TextureHandle handle) = 0;
+
+    virtual void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) = 0;
+    virtual void SubmitDrawCommand(const D3DDrawCommand& cmd) = 0;
+    virtual void EndFrameAndPresent() = 0;
+};
+
+using AudioMixerCallback = std::function<void(int16_t* out_interleaved, size_t frame_count)>;
+
+class IAudioBackend {
+public:
+    virtual ~IAudioBackend() = default;
+
+    virtual bool Init(uint32_t sample_rate, uint16_t channels) = 0;
+    virtual void SubmitMixedPCM(const int16_t* samples, size_t frame_count) = 0;
+    virtual void SetMixerCallback(AudioMixerCallback fn) = 0;
+    virtual void Shutdown() = 0;
+};
+
+struct MouseState {
+    int32_t dx = 0;
+    int32_t dy = 0;
+    int32_t wheel = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t buttons = 0;  // bit 0: left, bit 1: right, bit 2: middle
+};
+
+struct GamepadState {
+    float left_x = 0.0f;
+    float left_y = 0.0f;
+    float right_x = 0.0f;
+    float right_y = 0.0f;
+    float left_trigger = 0.0f;
+    float right_trigger = 0.0f;
+    uint32_t buttons = 0;  // XINPUT_GAMEPAD_* bitmask
+};
+
+class IInputBackend {
+public:
+    virtual ~IInputBackend() = default;
+
+    virtual void Poll() = 0;
+    virtual void GetKeyboardState(uint8_t dik_keys[256]) = 0;
+    virtual void GetMouseState(MouseState& out) = 0;
+    virtual uint32_t GetGamepadCount() = 0;
+    virtual bool GetGamepadState(uint32_t index, GamepadState& out) = 0;
+    virtual void SetVibration(uint32_t index, float left_motor, float right_motor) = 0;
+};
+
+}  // namespace aetherwin
