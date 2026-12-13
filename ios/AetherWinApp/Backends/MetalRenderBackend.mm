@@ -50,8 +50,8 @@ MetalRenderBackend::MetalRenderBackend() {
         command_queue_ = [device_ newCommandQueue];
         shader_lib_ = [device_ newDefaultLibrary];
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinFilterLinear;
-        sd.magFilter = MTLSamplerMagFilterLinear;
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
         sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
         sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         sampler_ = [device_ newSamplerStateWithDescriptor:sd];
