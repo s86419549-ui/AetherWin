@@ -24,6 +24,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sendVirtualGamepadLeftStickX:(float)x y:(float)y;
 
 + (BOOL)isJITEnabled;
++ (BOOL)isJITPoolPrepared;
++ (BOOL)prepareJITPool;
++ (NSString *)jitStatusDetail;
++ (int32_t)currentProcessID;
 + (nullable NSString *)detectPEArchitectureAtPath:(NSString *)exePath;
 + (NSArray<NSString *> *)connectedControllerNames;
 + (BOOL)isPhysicalKeyboardConnected;

@@ -31,6 +31,10 @@ jobs:
             }
           fi
 
+      - name: Apply iOS TXM Split-W^X JIT patch to Unicorn
+        run: |
+          python3 scripts/patch_unicorn_ios_jit.py third_party/unicorn
+
       - name: Build Unicorn Engine for iOS ARM64
         run: |
           cmake -S third_party/unicorn -B build_ios_unicorn -G Ninja \

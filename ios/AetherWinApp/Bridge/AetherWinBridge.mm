@@ -1,9 +1,11 @@
 #import "AetherWinBridge.h"
 
+#import "../Utilities/IOSJITAllocator.h"
 #import "../Backends/AVAudioBackend.h"
 #import "../Backends/IOSInputBackend.h"
 #import "../Backends/MetalRenderBackend.h"
 
+#include <TargetConditionals.h>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -16,8 +18,7 @@
 
 #include "aetherwin/emulator.hpp"
 #include "aetherwin/pe_loader.hpp"
-
-extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
+#include <unicorn/unicorn.h>
 
 @interface AetherWinRunner () {
     std::unique_ptr<aetherwin::Emulator> _emu;
@@ -85,6 +86,12 @@ extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersiz
 
 - (BOOL)loadExecutableAtPath:(NSString *)exePath error:(NSError **)error {
     [self stop];
+#if defined(__APPLE__) && TARGET_OS_IOS
+    IOSJITAllocator *allocator = [IOSJITAllocator sharedAllocator];
+    if ([allocator preparePoolIfNeeded] && allocator.isPoolPrepared) {
+        uc_ios_set_jit_pool(allocator.rxBase, allocator.rwBase, allocator.poolSize);
+    }
+#endif
     std::string err;
     std::filesystem::path p([exePath UTF8String]);
     if (!_emu->LoadExecutable(p, err)) {
@@ -186,13 +193,23 @@ extern "C" int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersiz
 }
 
 + (BOOL)isJITEnabled {
-    constexpr unsigned int CS_OPS_STATUS = 0;
-    constexpr unsigned int CS_DEBUGGED = 0x10000000U;
-    uint32_t flags = 0;
-    if (csops(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) == 0) {
-        return (flags & CS_DEBUGGED) != 0;
-    }
-    return NO;
+    return [[IOSJITAllocator sharedAllocator] isCSDebugged];
+}
+
++ (BOOL)isJITPoolPrepared {
+    return [[IOSJITAllocator sharedAllocator] isPoolPrepared];
+}
+
++ (BOOL)prepareJITPool {
+    return [[IOSJITAllocator sharedAllocator] preparePoolIfNeeded];
+}
+
++ (NSString *)jitStatusDetail {
+    return [[IOSJITAllocator sharedAllocator] statusSummary];
+}
+
++ (int32_t)currentProcessID {
+    return static_cast<int32_t>(getpid());
 }
 
 + (nullable NSString *)detectPEArchitectureAtPath:(NSString *)exePath {

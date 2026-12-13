@@ -203,6 +203,7 @@ private enum LibraryIO {
 
 struct LibraryView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
     @StateObject private var jitDetector = JITDetector()
 
     @State private var games: [GameFolderEntry] = []
@@ -391,24 +392,50 @@ struct LibraryView: View {
     }
 
     private var jitStatusBanner: some View {
-        HStack {
-            Circle()
-                .fill(jitDetector.isJITEnabled ? Color.green : Color.orange)
-                .frame(width: 10, height: 10)
-            Text(jitDetector.isJITEnabled
-                 ? "JIT Active (CS_DEBUGGED)"
-                 : "JIT Required（StikDebug / SideJIT で有効化してください）")
-                .font(.caption.weight(.medium))
-            Spacer()
-            Button("再確認") {
-                jitDetector.refresh()
-                connectedControllerCount = AetherWinRunner.connectedControllerNames().count
+        let dotColor: Color = jitDetector.isJITPoolPrepared
+            ? .green
+            : (jitDetector.isJITEnabled ? .yellow : .orange)
+        let titleText: String = jitDetector.isJITPoolPrepared
+            ? "JIT Active (TXM 32MB 準備完了)"
+            : (jitDetector.isJITEnabled
+               ? "CS_DEBUGGED 検出済 (TXM プール未確保)"
+               : "JIT Required（StikDebug で有効化）")
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 10, height: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                    if !jitDetector.statusDetail.isEmpty && !jitDetector.isJITPoolPrepared {
+                        Text(jitDetector.statusDetail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if !jitDetector.isJITPoolPrepared, let url = jitDetector.stikDebugURL {
+                    Button("StikDebug") {
+                        openURL(url)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+                Button("再確認") {
+                    jitDetector.refresh()
+                    connectedControllerCount = AetherWinRunner.connectedControllerNames().count
+                }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
-            .font(.caption)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(jitDetector.isJITEnabled ? Color.green.opacity(0.12) : Color.orange.opacity(0.15))
+        .background(dotColor.opacity(0.14))
     }
 
     private func gameCard(_ game: GameFolderEntry) -> some View {
