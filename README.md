@@ -7,16 +7,18 @@
 
 **AetherWin** は、非脱獄・JIT 有効化済みの iOS デバイス上で **Windows 実行ファイル（PE32 32bit / PE32+ 64bit `.exe`）を OS ブートなしで直接高速実行する** ユーザー空間エミュレータです。
 
-> **開発・検証状況**: コアエンジン（M1〜M3）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` 3/3 スイート）にすべて合格しています。iOS アプリ層（M4）は GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
+> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **4/4 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）に対応し、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
 
 ---
 
 ## 主な特徴
 
 - **PE32 (x86) / PE32+ (x86_64) 両対応**: PE ヘッダの `OptionalHeader.Magic` に応じて Unicorn Engine v2（`UC_MODE_32` / `UC_MODE_64`）を自動切り替えし、`.reloc` 再配置・IAT トランポリン解決・TEB/PEB 構築を実行。
-- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32` / `user32` / `gdi32` / `winmm` / `ucrtbase` / `d3d9` / `d3d8` / `dsound` / `dinput8` / `xinput1_4` を C++20 で直接実装。
+- **iOS 26/27 TXM（Split-W^X）JIT コードキャッシュ対応**: `IOSJITAllocator` が StikDebug `universal.js` 互換プロトコル（`JIT26PrepareRegion` / `JIT26Detach`）で 32 MiB の RX 領域を確保し、`vm_remap` による RW ミラーを生成。Unicorn v2.1.1 側の外部コードキャッシュパッチ（`uc_ios_set_jit_pool` / `uc_tcg_splitwx_diff`）と `sys_dcache_flush` + `sys_icache_invalidate` により TXM 環境でも安全に JIT 実行。
+- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動必須 API 含む）・`user32`・`gdi32`・`winmm`・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。IAT 未実装一覧ログ（`[LOADER] Unimplemented IAT imports`）および直近 32 件 HLE / `GetProcAddress` 履歴による障害診断に対応。
 - **再入安全なトランポリン & コールバック制御**: ゲストの `WndProc` や `IDirectInput8::EnumDevices` コールバックを `uc_context_save` / `uc_context_restore` でレジスタ退避した上でネスト実行可能。
 - **Shift-JIS（CP932）組み込み変換 & ケースインセンシティブ VFS**: プラットフォーム非依存の CP932 ↔ UTF-16/UTF-8 変換テーブル（`core/src/cp932_table.inl`）と大文字小文字を区別しない仮想ファイルシステムを内蔵し、日本語ファイル名やパス区切りを正確に解決。
+- **iOS ゲームライブラリ管理 UI**: フォルダ／単体 `.exe` の分離インポート、バックグラウンドコピー＆進捗表示、`Documents/Games/`・`Documents/` 直下の自動スキャン、フォルダ内複数 `.exe` の起動選択＆メイン `.exe` 記憶に対応。
 - **Metal 固定機能パイプライン・AVAudioEngine・GameController 統合**:
   - Direct3D 8/9 の FVF 頂点・テクスチャ形式変換を共通 `D3DDeviceState` で処理し、`MetalRenderBackend` へ転送。
   - DirectSound リングバッファ（ラップアラウンド `Lock`/`Unlock` 対応）をソフトウェアリサンプリングし、`AVAudioSourceNode` で再生。
@@ -45,11 +47,11 @@
 
 | レイヤー | 実装言語 | 依存先 | 主な役割 |
 | :--- | :--- | :--- | :--- |
-| **iOS UI / App 層** | Swift (SwiftUI) | ObjC++ Bridge (`AetherWinBridge.h`) | ゲームライブラリ、Metal 画面、コントローラ設定 UI、JIT 状態表示 |
-| **iOS ネイティブバックエンド層** | Objective-C++ / Metal | `core/include/aetherwin/backends.hpp` | `MetalRenderBackend`, `AVAudioBackend`, `IOSInputBackend` |
+| **iOS UI / App 層** | Swift (SwiftUI) | ObjC++ Bridge (`AetherWinBridge.h`) | ライブラリ管理、Metal 画面、コントローラ設定、`JITDetector` / StikDebug 連携 |
+| **iOS ネイティブバックエンド / JIT 層** | Objective-C++ / Metal | `core/include/aetherwin/backends.hpp` | `MetalRenderBackend`, `AVAudioBackend`, `IOSInputBackend`, `IOSJITAllocator` (TXM Split-W^X) |
 | **Win32/Win64 HLE 層** | C++20 | CPU / Memory / VFS / Backends | OS API・CRT・32/64bit COM vtable・GDI/D3D/DirectSound/入力 |
-| **ローダー & 実行コア層** | C++20 | Unicorn Engine v2 | PE32/PE32+ ローダー、4KB 仮想メモリ、IAT フック、ABI ディスパッチ |
-| **CPU エミュレーション層** | C (Unicorn v2.1.1) | なし | x86 / x86_64 命令デコードおよび JIT 実行 |
+| **ローダー & 実行コア層** | C++20 | Unicorn Engine v2 | PE32/PE32+ ローダー、4KB 仮想メモリ、IAT フック＆診断、ABI ディスパッチ |
+| **CPU エミュレーション層** | C (Unicorn v2.1.1 + Split-W^X パッチ) | なし | x86 / x86_64 命令デコードおよび JIT 実行（`uc_ios_set_jit_pool` 対応） |
 
 ---
 
@@ -86,9 +88,11 @@
    - [GitHub Releases](https://github.com/s86419549-ui/AetherWin/releases) から `AetherWin-<version>-unsigned.ipa`（および検証用 `SHA256SUMS.txt`）をダウンロードします。
 2. **サイドロード**:
    - AltStore / SideStore / Sideloadly 等を用いてご自身の Apple ID で署名し、iOS 17.0 以降のデバイスへインストールします。
-3. **JIT 有効化（必須）**:
-   - 非脱獄 iOS 環境では、StikDebug / SideJIT 等の外部デバッガで `AetherWin` プロセスに JIT（`CS_DEBUGGED` フラグ）をアタッチしてからゲームを起動してください。
-   - アプリ上部バナーの `JIT Active (CS_DEBUGGED)`（緑）で有効化状態を確認できます。
+3. **JIT 有効化（必須・iOS 26/27 TXM 対応）**:
+   - AetherWin を起動し、画面上部バナーの **「StikDebug」** ボタンをタップして `StikDebug`（`script-name=universal.js`）で JIT をアタッチします。
+   - AetherWin に戻る（または **「再確認」** をタップする）と `IOSJITAllocator` が 32 MiB の TXM Split-W^X プールを自動確保し、バナーが緑色の **`JIT Active (TXM 32MB 準備完了)`** に切り替わります。
+4. **ゲームの追加と起動**:
+   - 右上の「＋」から **「ゲームフォルダをインポート」** または **「単体 .exe をインポート」** を選ぶか、「ファイル」アプリで `このiPhone内/AetherWin/Games/` 配下にゲームフォルダを配置して一覧を更新します。
 
 ---
 
@@ -106,6 +110,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `hello_cli_x86.exe` / `hello_cli_x64.exe`（M1: 整数・SSE2・CP932 ファイル I/O・`VirtualAlloc`/`HeapAlloc`・`ExitProcess(42)`）
 - `gdi_window_x86.exe`（M2: `RegisterClassExA`・`CreateWindowExA`・`WM_CREATE` 再入・`CreateDIBSection` + `BitBlt`・入力反映）
 - `mini_danmaku_d3d9_x86.exe`（M3: D3D9 スプライト描画・`AlphaBlend`/`Additive`・DirectSound 440Hz サイン波・DirectInput8 / XInput / `joyGetPosEx` / 振動）
+- `msvc_crt_init_x86.exe`（`/MT` 32bit CRT 初期化：`SetHandleCount`, `GetVersionExA/W`, `GetEnvironmentStringsA`, `GetCPInfo`, `GetStringTypeA/ExA/W`, `LCMapStringA/W`, `Interlocked*`, `Fls*`, `GetTimeZoneInformation`, `GetFileType` 等）
 
 ### 2. コア & テストランナーのビルド・実行
 
@@ -129,6 +134,8 @@ AetherWin/
 ├── README.md                       # プロジェクト概要（本ファイル）
 ├── CHANGELOG.md                    # バージョン変更履歴
 ├── CMakeLists.txt                  # ルート CMake（Unicorn v2 + core + tests）
+├── scripts/
+│   └── patch_unicorn_ios_jit.py    # Unicorn v2.1.1 用 iOS TXM Split-W^X パッチ
 ├── docs/                           # 設計・HLE・描画/音声/入力・iOS・テスト・リリース仕様書
 ├── core/
 │   ├── CMakeLists.txt
@@ -137,11 +144,11 @@ AetherWin/
 ├── tests/
 │   ├── CMakeLists.txt
 │   ├── build_fixtures.ps1          # 32bit/64bit 実 .exe フィクスチャビルドスクリプト
-│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c
-│   └── test_runner.cpp             # M1〜M3 Headless 自動検証スイート
+│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c
+│   └── test_runner.cpp             # M1〜M3 + CRT 初期化 Headless 自動検証スイート
 ├── ios/
 │   ├── project.yml                 # XcodeGen 定義（iOS 17.0+ ARM64）
-│   └── AetherWinApp/               # SwiftUI Views, Utilities, ObjC++ Bridge, Metal/AVAudio/Input
+│   └── AetherWinApp/               # SwiftUI Views, IOSJITAllocator/JITDetector, ObjC++ Bridge, Metal/AVAudio/Input
 └── .github/
     └── workflows/
         ├── build-ios.yml           # PR / Push 時 iOS ARM64 未署名 IPA ビルド検証

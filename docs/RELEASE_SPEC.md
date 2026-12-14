@@ -21,12 +21,14 @@
 1. **ツール準備**: `brew install cmake ninja xcodegen`
 2. **Unicorn Engine v2.1.1 ソース準備**:
    - `git clone --depth 1 --branch 2.1.1 https://github.com/unicorn-engine/unicorn.git third_party/unicorn`（失敗時は公式リリース tarball `2.1.1.tar.gz` へフォールバック）。
-3. **Unicorn ARM64 静的ビルド**:
+3. **iOS TXM Split-W^X JIT パッチ適用**:
+   - `python3 scripts/patch_unicorn_ios_jit.py third_party/unicorn` を実行し、`uc_ios_set_jit_pool` および TCG Split-W^X パッチを適用する。
+4. **Unicorn ARM64 静的ビルド**:
    - `-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DUNICORN_ARCH=x86 -DUNICORN_BUILD_TESTS=OFF -DUNICORN_INSTALL=OFF -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5`
    - `build_ios_unicorn/libunicorn.a` および `third_party/unicorn/include` を `ios/build_deps/` へ配置。
-4. **`aetherwin_core` ARM64 静的ビルド**:
+5. **`aetherwin_core` ARM64 静的ビルド**:
    - `cmake -S core -B build_ios_core -G Ninja` に同一の iOS ARM64 フラグと `AETHERWIN_UNICORN_INCLUDE_DIR` / `AETHERWIN_UNICORN_LIBRARY` を渡してビルドし、`libaetherwin_core.a` を `ios/build_deps/lib/` へ配置。
-5. **XcodeGen & `xcodebuild`**:
+6. **XcodeGen & `xcodebuild`**:
    - `cd ios && xcodegen generate`
    - `xcodebuild -project AetherWin.xcodeproj -scheme AetherWin -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build`
 

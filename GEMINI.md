@@ -4,8 +4,9 @@
 
 ## 1. 自律実行ポリシー（厳守）
 
-- **途中確認なしで完走すること**: 設計・実装・ビルド・Windows ローカル自動テスト・バグ修正・iOS 実装・GitHub Actions 構築まで、ユーザーへの中間確認で止まらず最後まで自律的にやり切る。
+- **途中確認なしで完走すること**: 設計・実装・ビルド・Windows ローカル自動テスト・バグ修正・iOS 実装・GitHub Actions 構築・README/リリース整備まで、ユーザーへの中間確認で止まらず最後まで自律的にやり切る。
 - **仕様書の分割参照ルール**: 実装に入る前に必ず `docs/SPEC.md` を読み、各フェーズの実装直前に対応する専門仕様書を全文読み込むこと（記憶や推測で実装しない）。
+- **README・自動リリース仕様書の必須読み込みと同期**: 機能追加・バグ修正・ビルド/CI 設定変更・リリース作業を行う際は、必ず **`docs/README_SPEC.md`** および **`docs/RELEASE_SPEC.md`** を読み込み、変更内容に合わせて `README.md`、`CHANGELOG.md`、`.github/workflows/release-ios.yml` を仕様通りに最新状態へ同期すること。
 - **手抜き・プレースホルダ禁止**: `// TODO`、空関数、ダミー値返却によるテスト通過偽装を厳禁とする。すべての受け入れテストが実際の `.exe` 実行で PASS するまで実装・修正を繰り返すこと。
 - ユーザーへの報告は日本語で行うこと。
 
@@ -13,12 +14,12 @@
 
 | 実装フェーズ | 必ず事前に読むべき仕様書 | 主な成果物 |
 | :--- | :--- | :--- |
-| **全体設計・構成確認** | `docs/SPEC.md` | リポジトリ骨格、CMake 構成、インターフェース定義 |
+| **全体設計・構成確認** | `docs/SPEC.md`, `README.md` | リポジトリ骨格、CMake 構成、インターフェース定義 |
 | **M1: CPU + PEローダー + CLI** | `docs/CPU_LOADER_SPEC.md`, `docs/WIN32_HLE_SPEC.md`, `docs/TESTING_AND_CI_SPEC.md` | `cpu_engine`, `pe_loader`, `memory_manager`, `vfs`, `kernel32`, `crt`, `hello_cli` テスト |
 | **M2: Win32 GUI + GDI** | `docs/WIN32_HLE_SPEC.md`, `docs/TESTING_AND_CI_SPEC.md` | `user32`（`WndProc` 再入含む）, `gdi32`, `winmm`, `HeadlessRenderBackend`, `gdi_window` テスト |
 | **M3: D3D8/9 + Audio + Full Input** | `docs/GRAPHICS_AUDIO_INPUT_SPEC.md`, `docs/WIN32_HLE_SPEC.md`, `docs/TESTING_AND_CI_SPEC.md` | `com_bridge`, `d3d_common`, `d3d9`, `d3d8`, `dsound`, `dinput8`, `xinput`, `mini_danmaku_d3d9` テスト |
-| **M4: iOS App + Metal + CI** | `docs/IOS_UI_BUILD_SPEC.md`, `docs/GRAPHICS_AUDIO_INPUT_SPEC.md` | `MetalRenderBackend`, `Shaders.metal`, `AVAudioBackend`, `IOSInputBackend`, SwiftUI UI, `project.yml`, `build-ios.yml` |
-| **README・自動リリース基盤** | `docs/README_SPEC.md`, `docs/RELEASE_SPEC.md` | `README.md`, `CHANGELOG.md`, `.github/workflows/release-ios.yml`, SemVer タグ自動リリース |
+| **M4: iOS App + Metal + CI** | `docs/IOS_UI_BUILD_SPEC.md`, `docs/GRAPHICS_AUDIO_INPUT_SPEC.md`, `docs/RELEASE_SPEC.md` | `MetalRenderBackend`, `Shaders.metal`, `AVAudioBackend`, `IOSInputBackend`, SwiftUI UI, `project.yml`, `build-ios.yml` |
+| **README・自動リリース基盤（変更時は毎回参照）** | `docs/README_SPEC.md`, `docs/RELEASE_SPEC.md` | `README.md`, `CHANGELOG.md`, `.github/workflows/release-ios.yml`, SemVer タグ自動リリース |
 
 ## 3. 失敗を防ぐための絶対制約
 
@@ -30,7 +31,12 @@
    - `git clone` 時は Conda `(base)` の OpenSSL 干渉を避け、Git for Windows の `git` を使用すること。失敗時は ZIP ダウンロード＋作業ディレクトリ直下（`%TEMP%` 禁止）へ展開するフォールバックを使う。
    - Unicorn のビルドは `UNICORN_ARCH=x86` のみ有効化してビルド時間とリンクエラー要因を最小化する。
 6. **iOS 27 SwiftUI 互換**: 標準の `.pickerStyle(.segmented)` はシート／タブ内で無反応になる不具合があるため使用禁止。必ず `CustomSegmentedControl.swift`（`Button` + `.contentShape(Rectangle())`）を使うこと。
-7. **GitHub Actions ランナー**: `.github/workflows/build-ios.yml` は `macos-15`（または `macos-26-intel`）を明示指定し、`macos-latest` を使わないこと。
+7. **GitHub Actions ランナー & ワークフロー整合性（`docs/RELEASE_SPEC.md` 準拠）**:
+   - `.github/workflows/build-ios.yml` および `.github/workflows/release-ios.yml` は `macos-15`（または `macos-26-intel`）を明示指定し、`macos-latest` を使わないこと。
+   - `build-ios.yml` のビルド手順・CMake フラグ・Unicorn パッチを変更した場合は、必ず `docs/RELEASE_SPEC.md` §2 に従い `release-ios.yml` にも同一の変更を反映して整合性を維持すること。
+8. **README・CHANGELOG 事実厳守（`docs/README_SPEC.md` 準拠）**:
+   - `README.md` の更新時は `docs/README_SPEC.md` の必須 10 セクション構成を遵守し、未実装機能や未検証結果を「実装済み」として記載しないこと。
+   - `CHANGELOG.md` は Keep a Changelog 準拠（`## [vX.Y.Z] - YYYY-MM-DD` 見出し）を維持し、`release-ios.yml` の自動リリースノート抽出が壊れない形式にすること。
 
 ## 4. 自己修復プロトコル（エラー発生時）
 
@@ -48,3 +54,5 @@
 1. Windows ローカルで `core/` および全テストスイートが警告最小・エラーゼロでビルドできる。
 2. M1（32bit & 64bit CLI）、M2（Win32 GUI + GDI）、M3（D3D9/D3D8 + DirectSound + DirectInput/XInput/`joyGetPosEx`）の全自動テストが PASS する。
 3. `ios/` 配下の SwiftUI / ObjC++ / Metal コード、`ios/project.yml`、`.github/workflows/build-ios.yml` が `docs/IOS_UI_BUILD_SPEC.md` の仕様を過不足なく満たしている。
+4. `README.md` と `CHANGELOG.md` が `docs/README_SPEC.md` に準拠し、最新の実装およびテスト結果と完全に一致している。
+5. `.github/workflows/release-ios.yml` が `docs/RELEASE_SPEC.md` に準拠し、`build-ios.yml` と同一のビルド構成・`permissions: contents: write`・`AetherWin-${VERSION}-unsigned.ipa` / `SHA256SUMS.txt` 生成・冪等リリース公開を満たしている。

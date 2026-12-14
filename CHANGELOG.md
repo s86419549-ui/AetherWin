@@ -2,6 +2,28 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.2.0] - 2026-12-14
+
+### Added
+- **iOS 26/27 TXM Split-W^X JIT 対応**:
+  - `IOSJITAllocator`（`ios/AetherWinApp/Utilities/IOSJITAllocator.h` / `.mm`）を実装。StikDebug `universal.js` 互換の ARM64 naked 関数（`JIT26PrepareRegion` / `JIT26Detach`）および呼び出し限定 `SIGTRAP` 安全ガードにより 32 MiB RX 領域を取得し、`vm_remap` + `vm_protect` で同一物理ページの RW ミラーを作成して Split-W^X プールを構成。
+  - Unicorn Engine v2.1.1 用 iOS Split-W^X コードキャッシュパッチ（`scripts/patch_unicorn_ios_jit.py`）を追加し、`uc_ios_set_jit_pool`・`uc_tcg_splitwx_diff`・RW 書き込み／RX 実行分離・`sys_dcache_flush` + `sys_icache_invalidate` 同期を両 GitHub Actions ワークフロー（`build-ios.yml` / `release-ios.yml`）に組み込み。
+  - `JITDetector` / `LibraryView` に TXM 32MB プール状態表示とワンタップ「StikDebug」起動ボタン（`stikdebug://enable-jit?bundle-id=com.aetherwin.app&pid=<pid>&script-name=universal.js`）を追加し、`ios/project.yml` に `LSApplicationQueriesSchemes: [stikdebug]` を追加。
+- **MSVC 6.0 / 7.x CRT（東方Project 原作世代）必須 `kernel32.dll` HLE API 群**:
+  - `SetHandleCount`, `GetEnvironmentStringsA`, `GetStringTypeA`, `GetStringTypeExA`, `GetStringTypeExW`, `HeapValidate`, `InterlockedIncrement`, `InterlockedDecrement`, `InterlockedExchange`, `InterlockedCompareExchange`, `GetTimeZoneInformation`（JST UTC+9 設定）を正確な 32bit `stdcall` 引数個数で追加。
+- **IAT / HLE 診断ログ強化 & 32bit CRT 初期化テスト**:
+  - `PeLoader::Load` / `Emulator::LoadExecutable` で未実装 IAT 一覧 `[LOADER] Unimplemented IAT imports (N): ...` を出力し、`CpuEngine::RecordHleCall` の履歴保持件数を直近 32 件へ拡大、`GetProcAddress` 検索結果と `[UNIMPL]` タグを記録。
+  - `/MT` 静的 CRT 初期化および新規 `kernel32` API 群を検証するテストフィクスチャ `tests/fixtures/msvc_crt_init.c` とテストスイート `aetherwin_crt_init` を追加（`ctest` 4/4 PASS）。
+
+### Changed
+- `GetVersion`（`0x0A280105`）および `GetVersionExA/W` を Windows XP（5.1 Build 2600）相当へ更新し、`GetFileType`・`GetStringTypeW`・`LCMapStringW`・`SetUnhandledExceptionFilter`・`FlsGetValue` の準拠性を改善。
+- `LibraryView.swift` のインポート導線を「ゲームフォルダをインポート」と「単体 `.exe` をインポート」へ分離し、バックグラウンドコピー（`Task.detached`）＋進捗オーバーレイ、`Documents/Games/`・`Documents/` 直下フォルダの自動スキャン、複数 `.exe` 選択・メイン `.exe` 記憶機能を追加。
+
+### Fixed
+- iOS 27.0.1（TXM 有効）実機で `uc_emu_start` 直後に発生していた `EXC_BAD_ACCESS / SIGBUS (Instruction Abort Permission fault)` を解消。
+- 大容量ゲームフォルダ（445MB 級ファイル含む）のファイルピッカー選択時における UI フリーズ／進行不能問題を解消。
+- `kernel32.dll!SetHandleCount` 未実装時に 32bit `stdcall` 引数ポップが不足して `EIP=0x0` へ逸脱する問題を修正。
+
 ## [v0.1.0] - 2026-12-13
 
 ### Added
