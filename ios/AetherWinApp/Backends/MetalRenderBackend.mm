@@ -293,8 +293,13 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             std::memcpy(u.mvp, cmd.mvp.data(), sizeof(u.mvp));
             u.viewport[0] = static_cast<float>(cmd.viewport_x);
             u.viewport[1] = static_cast<float>(cmd.viewport_y);
-            u.viewport[2] = static_cast<float>(cmd.viewport_width);
-            u.viewport[3] = static_cast<float>(cmd.viewport_height);
+            if (cmd.is_2d_rhw) {
+                u.viewport[2] = static_cast<float>(std::max<uint32_t>(1, vw));
+                u.viewport[3] = static_cast<float>(std::max<uint32_t>(1, vh));
+            } else {
+                u.viewport[2] = static_cast<float>(cmd.viewport_width);
+                u.viewport[3] = static_cast<float>(cmd.viewport_height);
+            }
             u.fogColor[0] = ((cmd.fog_color >> 16) & 0xFFU) / 255.0f;
             u.fogColor[1] = ((cmd.fog_color >> 8) & 0xFFU) / 255.0f;
             u.fogColor[2] = (cmd.fog_color & 0xFFU) / 255.0f;
@@ -305,7 +310,15 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.fogParams[3] = cmd.alpha_test_enable ? 1.0f : 0.0f;
             u.extraParams[0] = cmd.alpha_ref;
 
-            [enc setVertexBytes:cmd.vertices.data() length:cmd.vertices.size() * sizeof(MetalVertex) atIndex:0];
+            const size_t vtx_bytes = cmd.vertices.size() * sizeof(MetalVertex);
+            if (vtx_bytes <= 4096) {
+                [enc setVertexBytes:cmd.vertices.data() length:vtx_bytes atIndex:0];
+            } else {
+                id<MTLBuffer> vb = [device_ newBufferWithBytes:cmd.vertices.data()
+                                                        length:vtx_bytes
+                                                       options:MTLResourceStorageModeShared];
+                [enc setVertexBuffer:vb offset:0 atIndex:0];
+            }
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             if (textured) {

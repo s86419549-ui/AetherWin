@@ -97,6 +97,10 @@ uint64_t CreateTexture9Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
     }};
     m[1] = {"AddRef", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }};
     m[2] = {"Release", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->Release(ctx.Arg(0)); }};
+    m[7] = {"SetPriority", 2, [](HleContext&) -> uint64_t { return 0; }};
+    m[8] = {"GetPriority", 1, [](HleContext&) -> uint64_t { return 0; }};
+    m[9] = {"PreLoad", 1, [](HleContext&) -> uint64_t { return 0; }};
+    m[10] = {"GetType", 1, [](HleContext&) -> uint64_t { return 3; }};
     m[13] = {"GetLevelCount", 1, [](HleContext&) -> uint64_t { return 1; }};
     m[17] = {"GetLevelDesc", 3, [](HleContext& ctx) -> uint64_t {
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
@@ -124,13 +128,22 @@ uint64_t CreateTexture9Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
     m[19] = {"LockRect", 5, [](HleContext& ctx) -> uint64_t {
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         uint64_t pLocked = ctx.Arg(2);
+        uint64_t pRect = ctx.Arg(3);
         if (!t || !pLocked) return 0x80070057ULL;
         if (!t->guest_lock_buf) {
             t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
         }
+        uint64_t byte_off = 0;
+        if (pRect) {
+            int32_t left = static_cast<int32_t>(ctx.Memory().ReadU32(pRect + 0));
+            int32_t top = static_cast<int32_t>(ctx.Memory().ReadU32(pRect + 4));
+            uint32_t cx = (left > 0) ? std::min<uint32_t>(static_cast<uint32_t>(left), t->width > 0 ? t->width - 1 : 0) : 0;
+            uint32_t cy = (top > 0) ? std::min<uint32_t>(static_cast<uint32_t>(top), t->height > 0 ? t->height - 1 : 0) : 0;
+            byte_off = static_cast<uint64_t>(cy) * t->pitch + static_cast<uint64_t>(cx) * BytesPerPixelForD3dFormat(t->format);
+        }
         t->locked = true;
         ctx.Memory().WriteU32(pLocked + 0, t->pitch);
-        ctx.Memory().WritePointer(pLocked + (ctx.Is64Bit() ? 8 : 4), t->guest_lock_buf);
+        ctx.Memory().WritePointer(pLocked + (ctx.Is64Bit() ? 8 : 4), t->guest_lock_buf + byte_off);
         return 0;
     }};
     m[20] = {"UnlockRect", 2, [](HleContext& ctx) -> uint64_t {
@@ -343,7 +356,8 @@ uint64_t CreateDevice9Com(Emulator& emu, uint64_t parent_d3d9, uint32_t adapter,
     }};
     m[43] = {"Clear", 7, [](HleContext& ctx) -> uint64_t {
         auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0));
-        if (dev) dev->Clear(static_cast<uint32_t>(ctx.Arg(3)), static_cast<uint32_t>(ctx.Arg(4)), ctx.ArgF32(5));
+        if (dev) dev->Clear(static_cast<uint32_t>(ctx.Arg(3)), static_cast<uint32_t>(ctx.Arg(4)),
+                            ctx.ArgF32(5), static_cast<uint32_t>(ctx.Arg(1)));
         return 0;
     }};
     m[44] = {"SetTransform", 3, [](HleContext& ctx) -> uint64_t {

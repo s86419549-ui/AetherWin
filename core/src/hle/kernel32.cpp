@@ -11,6 +11,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "aetherwin/cp932.hpp"
@@ -65,6 +66,7 @@ struct Kernel32State {
     uint64_t env_a_addr = 0;
     uint64_t unhandled_exception_filter = 0;
     uint32_t next_tid = 1002;
+    std::unordered_map<std::string, std::string> env_vars;
 };
 
 std::shared_ptr<Kernel32State> GetK32State(Emulator& emu) {
@@ -1635,9 +1637,65 @@ void RegisterKernel32(Emulator& emu) {
         return needed;
     });
 
+    d.Register("kernel32.dll", "SetEnvironmentVariableA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t lpName = ctx.Arg(0);
+        uint64_t lpValue = ctx.Arg(1);
+        if (!lpName) {
+            ctx.GetEmulator().SetLastError(87);
+            return 0;
+        }
+        std::string key = Cp932ToUtf8(ctx.Memory().ReadCString(lpName));
+        for (char& ch : key) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!lpValue) {
+            st->env_vars.erase(key);
+        } else {
+            st->env_vars[key] = ctx.Memory().ReadCString(lpValue);
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "SetEnvironmentVariableW", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t lpName = ctx.Arg(0);
+        uint64_t lpValue = ctx.Arg(1);
+        if (!lpName) {
+            ctx.GetEmulator().SetLastError(87);
+            return 0;
+        }
+        std::string key = Utf16ToUtf8(ctx.Memory().ReadWString(lpName));
+        for (char& ch : key) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        auto st = GetK32State(ctx.GetEmulator());
+        if (!lpValue) {
+            st->env_vars.erase(key);
+        } else {
+            st->env_vars[key] = Utf8ToCp932(Utf16ToUtf8(ctx.Memory().ReadWString(lpValue)));
+        }
+        return 1;
+    });
+
     d.Register("kernel32.dll", "GetEnvironmentVariableA", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
-        ctx.GetEmulator().SetLastError(203);  // ERROR_ENVVAR_NOT_FOUND
-        return 0;
+        uint64_t lpName = ctx.Arg(0);
+        uint64_t lpBuffer = ctx.Arg(1);
+        uint32_t nSize = static_cast<uint32_t>(ctx.Arg(2));
+        if (!lpName) {
+            ctx.GetEmulator().SetLastError(203);
+            return 0;
+        }
+        std::string key = Cp932ToUtf8(ctx.Memory().ReadCString(lpName));
+        for (char& ch : key) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        auto st = GetK32State(ctx.GetEmulator());
+        auto it = st->env_vars.find(key);
+        if (it == st->env_vars.end()) {
+            ctx.GetEmulator().SetLastError(203);  // ERROR_ENVVAR_NOT_FOUND
+            return 0;
+        }
+        uint32_t needed = static_cast<uint32_t>(it->second.size() + 1);
+        if (nSize < needed || !lpBuffer) {
+            return needed;
+        }
+        ctx.Memory().WriteCString(lpBuffer, it->second);
+        ctx.GetEmulator().SetLastError(0);
+        return static_cast<uint64_t>(it->second.size());
     });
 }
 

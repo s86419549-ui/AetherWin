@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.1] - 2026-12-15
+
+### Fixed
+- **D3D8 サーフェス転送 & バックバッファ背景描画**:
+  - `IDirect3DDevice8::GetBackBuffer`（Slot 16）がデバイスと紐づいたバックバッファサーフェスを返すよう修正し、`CopyRects`（Slot 28）で `ImageSurface`/`TextureSurface` → `BackBuffer`（タイトル背景・ロード画面を毎フレーム先頭のフルスクリーンクアッドとして Metal 描画）、`ImageSurface` → `TextureSurface`（RGBA8888 変換 & 即時 `UpdateTexture`）、および `GetSurfaceLevel` 経由 `LockRect`/`UnlockRect` によるテクスチャ更新を完全実装。
+  - `Clear`（`d3d8.cpp` Slot 36 / `d3d9.cpp` Slot 43）で `D3DCLEAR_TARGET` を伴わない Z バッファ専用クリア（`D3DCLEAR_ZBUFFER`）や矩形指定クリア時に既存 `staging_cmds_` とバックバッファが消去されて毎フレーム DrawCalls=1 しか残らなかった不具合を解消。
+  - `MetalRenderBackend.mm` で 4KB 超頂点バッファ向け `newBufferWithBytes:` + `setVertexBuffer:` 経路と `is_2d_rhw` 時の仮想解像度ビューポート補正を追加。
+- **D3D8/D3D9 プリミティブ展開 & フォーマット補正**:
+  - `ExpandTrianglesIfNeeded` のインデックス基準ループを修正し、`D3DPT_TRIANGLESTRIP` (5)・`D3DPT_TRIANGLEFAN` (6) を `TriangleList` へ展開。`DrawIndexedPrimitive` へ `BaseVertexIndex` と `max_index` 対応を反映。
+  - `D3DFVF_DIFFUSE` 未含頂点の白 `(1,1,1,1)` デフォルト維持、および `X8R8G8B8`/`R5G6B5`/`X1R5G5B5` の RGBA 変換時 `A=255` 設定を検証・保証。
+
+### Added
+- **不足スロット & Win32 API 補完**:
+  - `IDirect3DDevice8::ResourceManagerDiscardBytes`（Slot 5）, `CreateRenderTarget`（Slot 25）, `IDirect3DTexture8/9` の `SetPriority`（Slot 7）・`PreLoad`（Slot 9）, `kernel32.dll!SetEnvironmentVariableA/W` を実装。
+- **初回テクスチャ有効フレーム詳細トレース & `.txt` ログ出力**:
+  - `ActiveTextures > 0` 到達後の初回フレームにおける `Clear`/`CopyRects`/`DrawPrimitive`/`DrawPrimitiveUP`/`DrawIndexedPrimitive` 内訳（`[D3D][TRACE]`）を追加。
+  - `SessionLogger` と `LogViewerView` の出力・共有拡張子を `.txt`（`<ExeName>_YYYYMMDD_HHMMSS.txt` / `latest.txt`）へ変更。
+- **テスト追加**: `tests/fixtures/d3d8_render_test.c` および `aetherwin_d3d8_render` スイートを追加（`ctest` 7/7 PASS）。
+
 ## [v0.4.0] - 2026-12-15
 
 ### Added

@@ -122,7 +122,7 @@ struct LogViewerView: View {
     private var fileHeaderBar: some View {
         HStack {
             if logFiles.isEmpty {
-                Text("latest.log (未作成)")
+                Text("latest.txt (未作成)")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
             } else {
@@ -139,7 +139,7 @@ struct LogViewerView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "doc.text.fill")
-                        Text(activeFileItem?.name ?? "latest.log")
+                        Text(activeFileItem?.name ?? "latest.txt")
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Image(systemName: "chevron.down")
@@ -183,7 +183,7 @@ struct LogViewerView: View {
 
             if let shareURL = activeFileItem?.url {
                 ShareLink(item: shareURL) {
-                    Label(".log を共有", systemImage: "square.and.arrow.up")
+                    Label(".txt を共有", systemImage: "square.and.arrow.up")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)

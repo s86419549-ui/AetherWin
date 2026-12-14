@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -54,6 +55,7 @@ struct D3DTextureImpl {
     uint64_t guest_lock_buf = 0;
     TextureHandle backend_handle = 0;
     bool locked = false;
+    std::vector<uint8_t> rgba_cache;
 };
 
 struct D3DBufferImpl {
@@ -63,13 +65,18 @@ struct D3DBufferImpl {
     uint64_t guest_buf = 0;
 };
 
+class D3DDeviceState;
+
 struct D3DSurfaceImpl {
     uint32_t width = 640;
     uint32_t height = 480;
     uint32_t format = kD3dFmtA8R8G8B8;
     uint32_t pitch = 0;
     uint64_t guest_lock_buf = 0;
+    bool is_backbuffer = false;
+    bool is_render_target = false;
     std::shared_ptr<D3DTextureImpl> parent_tex;
+    std::weak_ptr<D3DDeviceState> owner_device;
 };
 
 struct StreamSourceBinding {
@@ -119,8 +126,18 @@ public:
     uint32_t BehaviorFlags() const noexcept { return behavior_flags_; }
     void SetStreamSource(uint32_t stream, std::shared_ptr<D3DBufferImpl> vb, uint32_t offset, uint32_t stride);
     void SetIndices(std::shared_ptr<D3DBufferImpl> ib, uint32_t base_vertex_index = 0);
+    int32_t BaseVertexIndex() const noexcept { return ib_base_vertex_; }
 
-    void Clear(uint32_t flags, uint32_t argb, float z);
+    uint32_t BackbufferWidth() const noexcept { return bb_w_; }
+    uint32_t BackbufferHeight() const noexcept { return bb_h_; }
+    const std::vector<uint8_t>& BackbufferRgba() const noexcept { return bb_rgba_; }
+    void ResizeBackbuffer(uint32_t w, uint32_t h);
+    void BlitRgbaToBackbuffer(const uint8_t* src_rgba, uint32_t src_w, uint32_t src_h,
+                              int32_t sx, int32_t sy, uint32_t copy_w, uint32_t copy_h,
+                              int32_t dx, int32_t dy);
+    void TraceFirstTexturedFrame(const std::string& detail);
+
+    void Clear(uint32_t flags, uint32_t argb, float z, uint32_t rect_count = 0);
     void BeginScene();
     void EndScene();
     void Present();
@@ -142,6 +159,8 @@ public:
 private:
     BlendMode ResolveBlendMode() const;
     std::array<float, 16> ComputeMvp() const;
+    void PopulateCommonDrawState(D3DDrawCommand& cmd) const;
+    void EmitBackbufferQuadIfNeeded();
     void ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, uint32_t stride,
                        std::vector<MetalVertex>& out_verts, bool& out_is_rhw) const;
     void ExpandTrianglesIfNeeded(uint32_t prim_type, const std::vector<MetalVertex>& verts,
@@ -149,6 +168,13 @@ private:
                                  D3DDrawCommand& out_cmd) const;
 
     Emulator& emu_;
+    uint32_t bb_w_ = 640;
+    uint32_t bb_h_ = 480;
+    std::vector<uint8_t> bb_rgba_;
+    TextureHandle bb_tex_handle_ = 0;
+    bool has_backbuffer_content_ = false;
+    bool backbuffer_emitted_this_frame_ = false;
+
     uint32_t vp_x_ = 0;
     uint32_t vp_y_ = 0;
     uint32_t vp_w_ = 640;
@@ -164,9 +190,13 @@ private:
     bool frame_begun_ = false;
     bool logged_first_begin_scene_ = false;
     uint64_t present_count_ = 0;
+    uint64_t frame_draw_calls_ = 0;
     uint64_t draw_calls_in_window_ = 0;
     uint64_t total_draw_calls_ = 0;
     uint32_t created_textures_ = 0;
+    bool frame_trace_active_ = false;
+    bool frame_trace_done_ = false;
+    uint32_t frame_trace_lines_ = 0;
 
     std::unordered_map<uint32_t, uint32_t> render_states_;
     std::array<std::shared_ptr<D3DTextureImpl>, 8> bound_textures_{};

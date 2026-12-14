@@ -453,6 +453,82 @@ void RunSuiteDiag() {
     Check(count_logs_containing("Recent HLE calls") == 1, "diag recent HLE calls logged");
 }
 
+void RunSuiteD3d8Render() {
+    std::cout << "=== Running Suite D3D8 Render & Surface Copy ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "d3d8_render_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_d3d8_render";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [d3d8_render] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "d3d8_render LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "d3d8_render RunToExit");
+    Check(emu.ExitCode() == 0, "d3d8_render ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("D3D8_RENDER_OK") != std::string::npos, "d3d8_render output verified");
+
+    const auto& cmds = render.DrawCommands();
+    Check(render.PresentCount() == 1, "d3d8_render PresentCount == 1");
+    Check(cmds.size() == 3, "d3d8_render 3 draw commands (BackBuffer + Strip + Fan; got " + std::to_string(cmds.size()) + ")");
+    if (cmds.size() >= 3) {
+        // 0: BackBuffer quad from CopyRects(R5G6B5 red 0xF800 -> BackBuffer, A=255)
+        Check(cmds[0].is_2d_rhw && cmds[0].texture != 0, "d3d8_render cmd[0] is BackBuffer quad");
+        auto bb_it = render.Textures().find(cmds[0].texture);
+        Check(bb_it != render.Textures().end() && bb_it->second.rgba.size() >= 4 &&
+                  bb_it->second.rgba[0] == 255 && bb_it->second.rgba[1] == 0 &&
+                  bb_it->second.rgba[2] == 0 && bb_it->second.rgba[3] == 255,
+              "d3d8_render BackBuffer pixel RGBA == (255,0,0,255)");
+
+        // 1: DrawPrimitiveUP(TRIANGLESTRIP, no-diffuse FVF) with X1R5G5B5 CopyRects -> TextureSurface
+        Check(cmds[1].primitive_type == aetherwin::D3DPrimitiveKind::TriangleList && cmds[1].indices.size() == 6,
+              "d3d8_render cmd[1] TRIANGLESTRIP expanded to 6 TriangleList indices");
+        Check(!cmds[1].vertices.empty() &&
+                  std::fabs(cmds[1].vertices[0].color[0] - 1.0f) < 1e-4f &&
+                  std::fabs(cmds[1].vertices[0].color[3] - 1.0f) < 1e-4f,
+              "d3d8_render cmd[1] no-diffuse FVF defaults vertex color to white (1,1,1,1)");
+        auto t1_it = render.Textures().find(cmds[1].texture);
+        Check(t1_it != render.Textures().end() && t1_it->second.rgba.size() >= 4 &&
+                  t1_it->second.rgba[0] == 0 && t1_it->second.rgba[1] == 255 &&
+                  t1_it->second.rgba[2] == 0 && t1_it->second.rgba[3] == 255,
+              "d3d8_render Texture1 X1R5G5B5->RGBA pixel == (0,255,0,255)");
+
+        // 2: DrawPrimitive(TRIANGLEFAN, VB) with GetSurfaceLevel->LockRect/UnlockRect R5G6B5 blue
+        Check(cmds[2].primitive_type == aetherwin::D3DPrimitiveKind::TriangleList && cmds[2].indices.size() == 6,
+              "d3d8_render cmd[2] TRIANGLEFAN expanded to 6 TriangleList indices");
+        auto t2_it = render.Textures().find(cmds[2].texture);
+        Check(t2_it != render.Textures().end() && t2_it->second.rgba.size() >= 4 &&
+                  t2_it->second.rgba[0] == 0 && t2_it->second.rgba[1] == 0 &&
+                  t2_it->second.rgba[2] == 255 && t2_it->second.rgba[3] == 255,
+              "d3d8_render Texture2 GetSurfaceLevel->UnlockRect R5G6B5 pixel == (0,0,255,255)");
+    }
+
+    size_t trace_count = 0;
+    for (const auto& l : logs) {
+        if (l.find("[D3D][TRACE]") != std::string::npos) ++trace_count;
+    }
+    Check(trace_count >= 3, "d3d8_render emitted [D3D][TRACE] diagnostics (" + std::to_string(trace_count) + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -480,6 +556,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "diag" || suite == "all") {
         RunSuiteDiag();
+    }
+    if (suite == "d3d8_render" || suite == "all") {
+        RunSuiteD3d8Render();
     }
 
     return g_failed ? 1 : 0;

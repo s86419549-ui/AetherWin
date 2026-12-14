@@ -9,7 +9,7 @@ struct LogFileItem: Identifiable, Hashable {
     var id: URL { url }
 
     var isLatest: Bool {
-        name == "latest.log"
+        name == "latest.txt" || name == "latest.log"
     }
 }
 
@@ -29,7 +29,7 @@ final class SessionLogger {
     }
 
     var latestLogURL: URL {
-        logsDirectory.appendingPathComponent("latest.log")
+        logsDirectory.appendingPathComponent("latest.txt")
     }
 
     private(set) var currentSessionLogURL: URL?
@@ -56,7 +56,7 @@ final class SessionLogger {
         fmt.dateFormat = "yyyyMMdd_HHmmss"
         let stamp = fmt.string(from: Date())
 
-        let sessionURL = dir.appendingPathComponent("\(baseName)_\(stamp).log")
+        let sessionURL = dir.appendingPathComponent("\(baseName)_\(stamp).txt")
         let iso = ISO8601DateFormatter().string(from: Date())
         let header = "# AetherWin Session Log\n# Exe: \(exeURL.lastPathComponent)\n# Started: \(iso)\n"
         if let data = header.data(using: .utf8) {
@@ -89,7 +89,7 @@ final class SessionLogger {
         }
 
         var items: [LogFileItem] = []
-        for url in urls where url.pathExtension.lowercased() == "log" {
+        for url in urls where url.pathExtension.lowercased() == "txt" || url.pathExtension.lowercased() == "log" {
             let rv = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
             let mdate = rv?.contentModificationDate ?? Date.distantPast
             let sz = Int64(rv?.fileSize ?? 0)
