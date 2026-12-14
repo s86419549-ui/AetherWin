@@ -13,6 +13,7 @@ enum class HandleKind : uint8_t {
     DC,
     Bitmap,
     Brush,
+    Font,
     Mutex,
     Event,
     Thread,

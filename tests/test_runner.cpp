@@ -362,6 +362,40 @@ void RunSuiteCrtInit() {
           "crt_init output verified (" + console_out + ")");
 }
 
+void RunSuiteD3d8() {
+    std::cout << "=== Running Suite D3D8 & Win32 ABI ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "d3d8_device_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_d3d8";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [d3d8] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "d3d8 LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "d3d8 RunToExit");
+    Check(emu.ExitCode() == 0, "d3d8 ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("D3D8_TEST_OK caps=2048x2048 vp=384x448") != std::string::npos,
+          "d3d8 output verified (" + console_out + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -383,6 +417,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "crt_init" || suite == "all") {
         RunSuiteCrtInit();
+    }
+    if (suite == "d3d8" || suite == "all") {
+        RunSuiteD3d8();
     }
 
     return g_failed ? 1 : 0;

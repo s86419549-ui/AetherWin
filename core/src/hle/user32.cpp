@@ -741,6 +741,55 @@ void RegisterUser32(Emulator& emu) {
         }
         return 1;
     });
+
+    d.Register("user32.dll", "SystemParametersInfoA", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint32_t action = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t pv = ctx.Arg(2);
+        if (pv) {
+            if (action == 0x0030U) {  // SPI_GETWORKAREA
+                ctx.Memory().WriteU32(pv + 0, 0);
+                ctx.Memory().WriteU32(pv + 4, 0);
+                ctx.Memory().WriteU32(pv + 8, 640);
+                ctx.Memory().WriteU32(pv + 12, 480);
+            } else if (action == 0x0010U || action == 0x000EU) {  // SPI_GETSCREENSAVEACTIVE / TIMEOUT
+                ctx.Memory().WriteU32(pv, 0);
+            }
+        }
+        return 1;
+    });
+    d.Register("user32.dll", "GetForegroundWindow", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return GetU32State(ctx.GetEmulator())->primary_hwnd;
+    });
+    d.Register("user32.dll", "GetWindowThreadProcessId", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        if (ctx.Arg(1)) ctx.Memory().WriteU32(ctx.Arg(1), 1000U);
+        return 1001U;
+    });
+    d.Register("user32.dll", "AttachThreadInput", CallingConv::Stdcall, 3, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("user32.dll", "SetActiveWindow", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t hwnd = ctx.Arg(0);
+        return hwnd ? hwnd : GetU32State(ctx.GetEmulator())->primary_hwnd;
+    });
+    d.Register("user32.dll", "SetTimer", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint64_t id = ctx.Arg(1);
+        return id ? id : 1ULL;
+    });
+    d.Register("user32.dll", "KillTimer", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("user32.dll", "SetKeyboardState", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("user32.dll", "WINNLSEnableIME", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("user32.dll", "PostThreadMessageA", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        auto st = GetU32State(ctx.GetEmulator());
+        QueuedMsg m{};
+        m.hwnd = st->primary_hwnd;
+        m.message = static_cast<uint32_t>(ctx.Arg(1));
+        m.wparam = ctx.Arg(2);
+        m.lparam = ctx.Arg(3);
+        st->msg_queue.push_back(m);
+        return 1;
+    });
+    d.Register("user32.dll", "MsgWaitForMultipleObjects", CallingConv::Stdcall, 5, [](HleContext&) -> uint64_t {
+        return 0;  // WAIT_OBJECT_0
+    });
+    d.Register("user32.dll", "SetCursor", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
 }
 
 }  // namespace aetherwin::hle

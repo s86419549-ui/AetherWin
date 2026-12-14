@@ -56,4 +56,10 @@ if (Test-Path "$fixturesDir\msvc_crt_init.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\msvc_crt_init_x86.exe`" /Fo:`"$OutDir\msvc_crt_init_x86.obj`" `"$fixturesDir\msvc_crt_init.c`" kernel32.lib"
 }
 
+# D3D8 + th07 Win32 API stack balance test x86 (/MT)
+if (Test-Path "$fixturesDir\d3d8_device_test.c") {
+    Write-Output "Building d3d8_device_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_device_test_x86.exe`" /Fo:`"$OutDir\d3d8_device_test_x86.obj`" `"$fixturesDir\d3d8_device_test.c`" kernel32.lib user32.lib gdi32.lib ole32.lib winmm.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

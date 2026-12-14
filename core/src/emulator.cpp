@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <fstream>
 
+#include "aetherwin/hle/com_bridge.hpp"
 #include "aetherwin/hle/crt.hpp"
 #include "aetherwin/hle/d3d8.hpp"
 #include "aetherwin/hle/d3d9.hpp"
@@ -151,6 +152,7 @@ void Emulator::RegisterAllHleModules() {
     hle::RegisterDirectSound(*this);
     hle::RegisterDirectInput8(*this);
     hle::RegisterXInput(*this);
+    hle::RegisterOle32(*this);
 }
 
 bool Emulator::RunToExit(uint32_t max_hle_steps) {

@@ -67,6 +67,8 @@ struct D3DSurfaceImpl {
     uint32_t width = 640;
     uint32_t height = 480;
     uint32_t format = kD3dFmtA8R8G8B8;
+    uint32_t pitch = 0;
+    uint64_t guest_lock_buf = 0;
     std::shared_ptr<D3DTextureImpl> parent_tex;
 };
 
@@ -93,7 +95,28 @@ public:
     void SetTransform(uint32_t state, const std::array<float, 16>& mat);
     std::array<float, 16> GetTransform(uint32_t state) const;
 
-    void SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+    void SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     float min_z = 0.0f, float max_z = 1.0f);
+    uint32_t ViewportX() const noexcept { return vp_x_; }
+    uint32_t ViewportY() const noexcept { return vp_y_; }
+    uint32_t ViewportW() const noexcept { return vp_w_; }
+    uint32_t ViewportH() const noexcept { return vp_h_; }
+    float ViewportMinZ() const noexcept { return vp_min_z_; }
+    float ViewportMaxZ() const noexcept { return vp_max_z_; }
+
+    void SetParentD3D(uint64_t obj) noexcept { parent_d3d_ = obj; }
+    uint64_t ParentD3D() const noexcept { return parent_d3d_; }
+
+    void SetCreationParameters(uint32_t adapter, uint32_t dev_type, uint64_t focus_hwnd, uint32_t behavior) noexcept {
+        adapter_ordinal_ = adapter;
+        device_type_ = dev_type;
+        focus_window_ = focus_hwnd;
+        behavior_flags_ = behavior;
+    }
+    uint32_t AdapterOrdinal() const noexcept { return adapter_ordinal_; }
+    uint32_t DeviceType() const noexcept { return device_type_; }
+    uint64_t FocusWindow() const noexcept { return focus_window_; }
+    uint32_t BehaviorFlags() const noexcept { return behavior_flags_; }
     void SetStreamSource(uint32_t stream, std::shared_ptr<D3DBufferImpl> vb, uint32_t offset, uint32_t stride);
     void SetIndices(std::shared_ptr<D3DBufferImpl> ib, uint32_t base_vertex_index = 0);
 
@@ -129,6 +152,13 @@ private:
     uint32_t vp_y_ = 0;
     uint32_t vp_w_ = 640;
     uint32_t vp_h_ = 480;
+    float vp_min_z_ = 0.0f;
+    float vp_max_z_ = 1.0f;
+    uint64_t parent_d3d_ = 0;
+    uint32_t adapter_ordinal_ = 0;
+    uint32_t device_type_ = 1;
+    uint64_t focus_window_ = 0;
+    uint32_t behavior_flags_ = 0;
     uint32_t current_fvf_ = 0;
     bool frame_begun_ = false;
 

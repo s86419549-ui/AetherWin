@@ -52,6 +52,7 @@ private:
 };
 
 std::shared_ptr<ComObjectStore> GetComStore(Emulator& emu);
+void RegisterOle32(Emulator& emu);
 
 }  // namespace hle
 }  // namespace aetherwin

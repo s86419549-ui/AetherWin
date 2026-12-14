@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **D3D8 / D3D9 COM vtable 全スロット引数厳密化 & `IDirect3DSurface8` 実装**:
+  - `IDirect3DDevice8` 全 98 スロット（`CreateDepthStencilSurface=6`, `CopyRects=6` 含む）および `IDirect3DTexture8` / `IDirect3DSurface8` / `IDirect3DVertexBuffer8` / `IDirect3DIndexBuffer8` / D3D9 補助インターフェースに正確な 32bit `stdcall` 引数個数テーブルを適用。
+  - `IDirect3DDevice8` の `GetDirect3D`(6), `GetDeviceCaps`(7, 212B `D3DCAPS8`), `GetDisplayMode`(8), `GetCreationParameters`(9), `SetCursorProperties`(10), `GetBackBuffer`(16), `CreateImageSurface`(27), `CopyRects`(28), `SetViewport`(40), `GetViewport`(41) 等および `IDirect3DSurface8`（`GetDesc`/`LockRect`/`UnlockRect`）を実装。
+- **Win32 / GDI / OLE32 / WinMM 43 API 追加実装（東方妖々夢 `th07.exe` IAT 対応）**:
+  - `user32.dll`: `SystemParametersInfoA`, `GetForegroundWindow`, `GetWindowThreadProcessId`, `AttachThreadInput`, `SetActiveWindow`, `SetTimer`, `KillTimer`, `SetKeyboardState`, `WINNLSEnableIME`, `PostThreadMessageA`, `MsgWaitForMultipleObjects`, `SetCursor`。
+  - `kernel32.dll`: `GetConsoleTitleA`, `GetLocaleInfoA`, `RaiseException`, `RtlUnwind`, `VirtualQuery`, `GetSystemInfo`, `CompareStringA`, `CompareStringW`, `IsBadWritePtr`, `IsBadReadPtr`, `IsBadCodePtr`, `GetTimeFormatA`, `GetDateFormatA`, `GetEnvironmentVariableA`。
+  - `gdi32.dll`: `SetTextColor`, `CreateFontA`, `SetBkMode`, `TextOutA`（`HandleKind::Font` / `SelectObject` 連携含む）。
+  - `ole32.dll`: `CoInitialize`, `CoInitializeEx`, `CoUninitialize`, `CoCreateInstance`。
+  - `winmm.dll`: `timeGetDevCaps`, `timeSetEvent`, `timeKillEvent`, `midiOutOpen`, `midiOutClose`, `midiOutReset`, `midiOutShortMsg`, `midiOutLongMsg`, `midiOutPrepareHeader`, `midiOutUnprepareHeader`。
+- **テスト追加**: `tests/fixtures/d3d8_device_test.c` および `aetherwin_d3d8` スイートを追加（`ctest` 5/5 PASS）。
+
+### Fixed
+- 未実装の `IDirect3DDevice8` スロットおよび未実装 Win32 API で 32bit `stdcall` 引数がポップされずスタックズレを起こしていた不具合を解消。
+
 ## [v0.2.0] - 2026-12-14
 
 ### Added

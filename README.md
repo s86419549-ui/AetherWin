@@ -7,7 +7,7 @@
 
 **AetherWin** は、非脱獄・JIT 有効化済みの iOS デバイス上で **Windows 実行ファイル（PE32 32bit / PE32+ 64bit `.exe`）を OS ブートなしで直接高速実行する** ユーザー空間エミュレータです。
 
-> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **4/4 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）に対応し、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
+> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化 + D3D8 デバイス/Win32 stdcall ABI）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **5/5 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）に対応し、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
 
 ---
 
@@ -15,7 +15,7 @@
 
 - **PE32 (x86) / PE32+ (x86_64) 両対応**: PE ヘッダの `OptionalHeader.Magic` に応じて Unicorn Engine v2（`UC_MODE_32` / `UC_MODE_64`）を自動切り替えし、`.reloc` 再配置・IAT トランポリン解決・TEB/PEB 構築を実行。
 - **iOS 26/27 TXM（Split-W^X）JIT コードキャッシュ対応**: `IOSJITAllocator` が StikDebug `universal.js` 互換プロトコル（`JIT26PrepareRegion` / `JIT26Detach`）で 32 MiB の RX 領域を確保し、`vm_remap` による RW ミラーを生成。Unicorn v2.1.1 側の外部コードキャッシュパッチ（`uc_ios_set_jit_pool` / `uc_tcg_splitwx_diff`）と `sys_dcache_flush` + `sys_icache_invalidate` により TXM 環境でも安全に JIT 実行。
-- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動必須 API 含む）・`user32`・`gdi32`・`winmm`・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。IAT 未実装一覧ログ（`[LOADER] Unimplemented IAT imports`）および直近 32 件 HLE / `GetProcAddress` 履歴による障害診断に対応。
+- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動・システム情報/ロケール/例外 API 含む）・`user32`・`gdi32`（DIB・フォント/テキスト）・`winmm`（タイマー・ジョイスティック・MIDI スタブ）・`ole32`（`CoInitialize`/`CoUninitialize`/`CoCreateInstance`）・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。IAT 未実装一覧ログ（`[LOADER] Unimplemented IAT imports`）および直近 32 件 HLE / `GetProcAddress` 履歴による障害診断に対応。
 - **再入安全なトランポリン & コールバック制御**: ゲストの `WndProc` や `IDirectInput8::EnumDevices` コールバックを `uc_context_save` / `uc_context_restore` でレジスタ退避した上でネスト実行可能。
 - **Shift-JIS（CP932）組み込み変換 & ケースインセンシティブ VFS**: プラットフォーム非依存の CP932 ↔ UTF-16/UTF-8 変換テーブル（`core/src/cp932_table.inl`）と大文字小文字を区別しない仮想ファイルシステムを内蔵し、日本語ファイル名やパス区切りを正確に解決。
 - **iOS ゲームライブラリ管理 UI**: フォルダ／単体 `.exe` の分離インポート、バックグラウンドコピー＆進捗表示、`Documents/Games/`・`Documents/` 直下の自動スキャン、フォルダ内複数 `.exe` の起動選択＆メイン `.exe` 記憶に対応。
@@ -59,7 +59,7 @@
 
 ### Graphics（GDI / Direct3D 8 & 9 → Metal）
 - **GDI DIB**: `CreateDIBSection` / `BitBlt` / `StretchDIBits` / `SetDIBitsToDevice` で BGRA → RGBA8888 変換し `IRenderBackend::PresentFramebuffer` へ転送。
-- **Direct3D 8 / 9 FFP**: `IDirect3D8` / `IDirect3DDevice8` および `IDirect3D9` / `IDirect3DDevice9` の正確な COM vtable を `D3DDeviceState` へ接続。
+- **Direct3D 8 / 9 FFP**: `IDirect3D8` / `IDirect3DDevice8`（全 98 スロット stdcall 引数テーブル・`IDirect3DSurface8`・`GetDeviceCaps`/`GetDisplayMode`/`CreateImageSurface`/`SetViewport` 等）および `IDirect3D9` / `IDirect3DDevice9` の正確な COM vtable を `D3DDeviceState` へ接続。
   - 頂点シェーダ: `vs_2d_rhw`（仮想解像度から Metal NDC 変換、Y 反転）、`vs_3d_mvp`（World/View/Projection 行列・頂点フォグ）。
   - フラグメントシェーダ: `fs_textured` / `fs_untextured`（`ALPHATESTENABLE` による `discard_fragment()` 対応）。
   - ブレンドモード: `Opaque` / `AlphaBlend` / `Additive` / `Multiply` の 4 種 PSO キャッシュ。
@@ -111,6 +111,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `gdi_window_x86.exe`（M2: `RegisterClassExA`・`CreateWindowExA`・`WM_CREATE` 再入・`CreateDIBSection` + `BitBlt`・入力反映）
 - `mini_danmaku_d3d9_x86.exe`（M3: D3D9 スプライト描画・`AlphaBlend`/`Additive`・DirectSound 440Hz サイン波・DirectInput8 / XInput / `joyGetPosEx` / 振動）
 - `msvc_crt_init_x86.exe`（`/MT` 32bit CRT 初期化：`SetHandleCount`, `GetVersionExA/W`, `GetEnvironmentStringsA`, `GetCPInfo`, `GetStringTypeA/ExA/W`, `LCMapStringA/W`, `Interlocked*`, `Fls*`, `GetTimeZoneInformation`, `GetFileType` 等）
+- `d3d8_device_test_x86.exe`（`IDirect3DDevice8` スロット 6/7/8/9/10/27/40/41・`IDirect3DSurface8`・43 種の Win32/GDI/OLE/WinMM `stdcall` スタック整合検証）
 
 ### 2. コア & テストランナーのビルド・実行
 
@@ -144,8 +145,8 @@ AetherWin/
 ├── tests/
 │   ├── CMakeLists.txt
 │   ├── build_fixtures.ps1          # 32bit/64bit 実 .exe フィクスチャビルドスクリプト
-│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c
-│   └── test_runner.cpp             # M1〜M3 + CRT 初期化 Headless 自動検証スイート
+│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c, d3d8_device_test.c
+│   └── test_runner.cpp             # M1〜M3 + CRT 初期化 + D3D8 ABI Headless 自動検証スイート
 ├── ios/
 │   ├── project.yml                 # XcodeGen 定義（iOS 17.0+ ARM64）
 │   └── AetherWinApp/               # SwiftUI Views, IOSJITAllocator/JITDetector, ObjC++ Bridge, Metal/AVAudio/Input

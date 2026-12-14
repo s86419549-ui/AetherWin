@@ -94,11 +94,13 @@ std::array<float, 16> D3DDeviceState::GetTransform(uint32_t state) const {
     return world_mat_;
 }
 
-void D3DDeviceState::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+void D3DDeviceState::SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h, float min_z, float max_z) {
     vp_x_ = x;
     vp_y_ = y;
     vp_w_ = std::max<uint32_t>(1, w);
     vp_h_ = std::max<uint32_t>(1, h);
+    vp_min_z_ = min_z;
+    vp_max_z_ = max_z;
 }
 
 void D3DDeviceState::SetStreamSource(uint32_t stream, std::shared_ptr<D3DBufferImpl> vb,

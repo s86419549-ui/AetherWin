@@ -23,12 +23,19 @@ struct GdiBrush {
     uint32_t color_bgr = 0;  // COLORREF 0x00BBGGRR
 };
 
+struct GdiFont {
+    int32_t height = 16;
+};
+
 struct GdiDC {
     uint64_t hwnd = 0;
     uint32_t width = 640;
     uint32_t height = 480;
     uint64_t selected_bitmap = 0;
     uint64_t selected_brush = 0;
+    uint64_t selected_font = 0;
+    uint32_t text_color = 0x00000000U;
+    uint32_t bk_mode = 2;  // OPAQUE
     bool is_memory_dc = false;
 };
 

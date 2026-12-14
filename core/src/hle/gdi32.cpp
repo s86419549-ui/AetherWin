@@ -103,6 +103,11 @@ void RegisterGdi32(Emulator& emu) {
             dc->selected_brush = obj;
             return prev;
         }
+        if (ctx.GetEmulator().Handles().Get<GdiFont>(obj, HandleKind::Font)) {
+            uint64_t prev = dc->selected_font;
+            dc->selected_font = obj;
+            return prev;
+        }
         return 0;
     });
 
@@ -234,6 +239,34 @@ void RegisterGdi32(Emulator& emu) {
         tmp.guest_bits_addr = lpBits;
         PresentBitmapToRenderBackend(ctx.GetEmulator(), tmp, w, h);
         return h;
+    });
+
+    d.Register("gdi32.dll", "SetTextColor", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
+        uint32_t color = static_cast<uint32_t>(ctx.Arg(1));
+        if (!dc) return 0xFFFFFFFFU;  // CLR_INVALID
+        uint32_t prev = dc->text_color;
+        dc->text_color = color;
+        return prev;
+    });
+
+    d.Register("gdi32.dll", "SetBkMode", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
+        uint32_t mode = static_cast<uint32_t>(ctx.Arg(1));
+        if (!dc) return 0;
+        uint32_t prev = dc->bk_mode;
+        dc->bk_mode = mode;
+        return prev;
+    });
+
+    d.Register("gdi32.dll", "CreateFontA", CallingConv::Stdcall, 14, [](HleContext& ctx) -> uint64_t {
+        auto font = std::make_shared<GdiFont>();
+        font->height = ctx.ArgI32(0);
+        return ctx.GetEmulator().Handles().Allocate(HandleKind::Font, font);
+    });
+
+    d.Register("gdi32.dll", "TextOutA", CallingConv::Stdcall, 5, [](HleContext&) -> uint64_t {
+        return 1;
     });
 }
 

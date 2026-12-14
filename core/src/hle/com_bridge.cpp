@@ -74,4 +74,16 @@ uint32_t ComObjectStore::Release(uint64_t obj_addr) {
     return 0;
 }
 
+void RegisterOle32(Emulator& emu) {
+    auto& d = emu.Dispatcher();
+    d.Register("ole32.dll", "CoInitialize", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("ole32.dll", "CoInitializeEx", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("ole32.dll", "CoUninitialize", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("ole32.dll", "CoCreateInstance", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t ppv = ctx.Arg(4);
+        if (ppv) ctx.Memory().WritePointer(ppv, 0);
+        return 0x80004002ULL;  // E_NOINTERFACE
+    });
+}
+
 }  // namespace aetherwin::hle

@@ -54,6 +54,28 @@ void RegisterWinmm(Emulator& emu) {
     });
     d.Register("winmm.dll", "timeBeginPeriod", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
     d.Register("winmm.dll", "timeEndPeriod", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "timeGetDevCaps", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t ptc = ctx.Arg(0);
+        uint32_t cbtc = static_cast<uint32_t>(ctx.Arg(1));
+        if (!ptc || cbtc < 8) return 96;  // TIMERR_NOCANDO
+        ctx.Memory().WriteU32(ptc + 0, 1);        // wPeriodMin
+        ctx.Memory().WriteU32(ptc + 4, 1000000);  // wPeriodMax
+        return 0;
+    });
+    d.Register("winmm.dll", "timeSetEvent", CallingConv::Stdcall, 5, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("winmm.dll", "timeKillEvent", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+
+    d.Register("winmm.dll", "midiOutOpen", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t lphmo = ctx.Arg(0);
+        if (lphmo) ctx.Memory().WritePointer(lphmo, 0x00020001ULL);
+        return 0;  // MMSYSERR_NOERROR
+    });
+    d.Register("winmm.dll", "midiOutClose", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "midiOutReset", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "midiOutShortMsg", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "midiOutLongMsg", CallingConv::Stdcall, 3, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "midiOutPrepareHeader", CallingConv::Stdcall, 3, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "midiOutUnprepareHeader", CallingConv::Stdcall, 3, [](HleContext&) -> uint64_t { return 0; });
 
     d.Register("winmm.dll", "joyGetNumDevs", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
         auto* inp = ctx.GetEmulator().InputBackend();
