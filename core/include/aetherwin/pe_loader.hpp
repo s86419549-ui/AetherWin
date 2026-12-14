@@ -16,6 +16,7 @@ struct LoadedImage {
     uint64_t image_size = 0;
     uint64_t entry_point = 0;
     uint32_t subsystem = 0;
+    std::vector<std::string> unimplemented_imports;
     std::string error_message;
 };
 

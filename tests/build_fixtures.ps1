@@ -50,4 +50,10 @@ if (Test-Path "$fixturesDir\mini_danmaku_d3d9.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MD /Fe:`"$OutDir\mini_danmaku_d3d9_x86.exe`" /Fo:`"$OutDir\mini_danmaku_d3d9_x86.obj`" `"$fixturesDir\mini_danmaku_d3d9.c`" user32.lib gdi32.lib kernel32.lib d3d9.lib dsound.lib dinput8.lib dxguid.lib xinput.lib winmm.lib"
 }
 
+# MSVC CRT init x86 (/MT)
+if (Test-Path "$fixturesDir\msvc_crt_init.c") {
+    Write-Output "Building msvc_crt_init_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\msvc_crt_init_x86.exe`" /Fo:`"$OutDir\msvc_crt_init_x86.obj`" `"$fixturesDir\msvc_crt_init.c`" kernel32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

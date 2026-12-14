@@ -220,6 +220,21 @@ uint64_t HleDispatcher::FindRegisteredStub(const std::string& dll, const std::st
     return GetOrCreateStub(norm_dll, func_name);
 }
 
+bool HleDispatcher::IsImplemented(const std::string& dll, const std::string& func_name) const {
+    std::string key = MakeKey(dll, func_name);
+    return registry_.find(key) != registry_.end();
+}
+
+std::vector<std::string> HleDispatcher::GetUnimplementedStubNames() const {
+    std::vector<std::string> names;
+    for (const auto& s : stubs_) {
+        if (!s.implemented) {
+            names.push_back(s.dll + "!" + s.name);
+        }
+    }
+    return names;
+}
+
 bool HleDispatcher::DispatchStub(uint32_t stub_id, Emulator& emulator, CpuEngine& cpu, MemoryManager& memory) {
     if (stub_id >= stubs_.size()) {
         if (logger_) {
@@ -234,6 +249,9 @@ bool HleDispatcher::DispatchStub(uint32_t stub_id, Emulator& emulator, CpuEngine
     {
         std::ostringstream oss;
         oss << entry.dll << "!" << entry.name << " (ret=0x" << std::hex << ret_addr << ")";
+        if (!entry.implemented || !entry.handler) {
+            oss << " [UNIMPL]";
+        }
         cpu.RecordHleCall(oss.str());
     }
 

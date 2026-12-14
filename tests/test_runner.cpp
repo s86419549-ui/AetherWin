@@ -323,6 +323,45 @@ void RunSuiteM3() {
     }
 }
 
+void RunSuiteCrtInit() {
+    std::cout << "=== Running Suite CRT Init ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "msvc_crt_init_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_crt_init";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    bool saw_loader_log = false;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (msg.find("[LOADER] Unimplemented IAT imports") != std::string::npos) {
+            saw_loader_log = true;
+            std::cout << "  " << msg << "\n";
+        } else if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [crt_init] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "crt_init LoadExecutable (" + load_err + ")");
+    Check(saw_loader_log, "crt_init logged [LOADER] Unimplemented IAT imports");
+    Check(emu.RunToExit(), "crt_init RunToExit");
+    Check(emu.ExitCode() == 0, "crt_init ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("CRT_INIT_OK hc=64 ver=0x0A280105") != std::string::npos,
+          "crt_init output verified (" + console_out + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -341,6 +380,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "m3" || suite == "all") {
         RunSuiteM3();
+    }
+    if (suite == "crt_init" || suite == "all") {
+        RunSuiteCrtInit();
     }
 
     return g_failed ? 1 : 0;

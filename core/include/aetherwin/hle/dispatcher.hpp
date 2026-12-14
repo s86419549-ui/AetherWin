@@ -83,6 +83,8 @@ public:
 
     uint64_t GetOrCreateStub(const std::string& dll, const std::string& func_name);
     uint64_t FindRegisteredStub(const std::string& dll, const std::string& func_name);
+    bool IsImplemented(const std::string& dll, const std::string& func_name) const;
+    std::vector<std::string> GetUnimplementedStubNames() const;
 
     uint64_t AllocateDynamicStub(const std::string& dll, const std::string& func_name,
                                  CallingConv conv32, uint32_t stack_args32, HleHandler handler);

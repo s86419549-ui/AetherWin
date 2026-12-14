@@ -118,6 +118,19 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
         return false;
     }
 
+    if (loaded_image_.unimplemented_imports.empty()) {
+        Log(LogLevel::Info, "[LOADER] Unimplemented IAT imports (0): none");
+    } else {
+        std::string joined;
+        for (size_t i = 0; i < loaded_image_.unimplemented_imports.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += loaded_image_.unimplemented_imports[i];
+        }
+        Log(LogLevel::Warn,
+            "[LOADER] Unimplemented IAT imports (" +
+                std::to_string(loaded_image_.unimplemented_imports.size()) + "): " + joined);
+    }
+
     if (!cpu_.SetupEnvironment(loaded_image_.image_base, stub_base, stub_size, sentinel)) {
         out_error = "Failed to setup virtual memory / TEB / PEB";
         return false;

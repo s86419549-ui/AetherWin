@@ -424,7 +424,7 @@ bool CpuEngine::RestoreContext(const CpuContextSnapshot& snapshot) {
 }
 
 void CpuEngine::RecordHleCall(const std::string& entry) {
-    if (recent_hle_calls_.size() >= 16) {
+    if (recent_hle_calls_.size() >= 32) {
         recent_hle_calls_.pop_front();
     }
     recent_hle_calls_.push_back(entry);

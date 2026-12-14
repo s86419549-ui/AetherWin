@@ -180,6 +180,7 @@ bool PeLoader::DetectArchitecture(const std::vector<uint8_t>& file_bytes, Arch& 
 
 bool PeLoader::Load(const std::vector<uint8_t>& file_bytes, MemoryManager& memory,
                     HleDispatcher& dispatcher, LoadedImage& out_image) {
+    out_image.unimplemented_imports.clear();
     DosHeader dos{};
     if (!ReadStruct(file_bytes, 0, dos) || dos.e_magic != kDosMagic) {
         out_image.error_message = "Invalid DOS header";
@@ -357,6 +358,14 @@ bool PeLoader::Load(const std::vector<uint8_t>& file_bytes, MemoryManager& memor
                 if (stub_addr == 0) {
                     out_image.error_message = "Failed to allocate IAT stub for " + dll_name + "!" + func_name;
                     return false;
+                }
+                if (!dispatcher.IsImplemented(dll_name, func_name)) {
+                    std::string full_name = HleDispatcher::NormalizeDllName(dll_name) + "!" + func_name;
+                    if (std::find(out_image.unimplemented_imports.begin(),
+                                  out_image.unimplemented_imports.end(),
+                                  full_name) == out_image.unimplemented_imports.end()) {
+                        out_image.unimplemented_imports.push_back(std::move(full_name));
+                    }
                 }
                 memory.WritePointer(iat_addr + idx * ptr_size, stub_addr);
             }
