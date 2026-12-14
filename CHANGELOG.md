@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [v0.3.0] - 2026-12-15
 
 ### Added
 - **D3D8 / D3D9 COM vtable 全スロット引数厳密化 & `IDirect3DSurface8` 実装**:
