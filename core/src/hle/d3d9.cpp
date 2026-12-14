@@ -303,6 +303,9 @@ uint64_t CreateDevice9Com(Emulator& emu, uint64_t parent_d3d9, uint32_t adapter,
         if (auto* rb = ctx.GetEmulator().RenderBackend()) {
             tex->backend_handle = rb->CreateTexture(w, h);
         }
+        if (auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0))) {
+            dev->NotifyTextureCreated(w, h, fmt);
+        }
         ctx.Memory().WritePointer(pptex, CreateTexture9Com(ctx.GetEmulator(), tex));
         return 0;
     }};
@@ -581,6 +584,7 @@ uint64_t CreateDirect3D9Com(Emulator& emu) {
             }
             uint64_t dev = CreateDevice9Com(ctx.GetEmulator(), d3d9_obj, adapter, dev_type, focus_hwnd, behavior, w, h);
             ctx.Memory().WritePointer(ppdev, dev);
+            ctx.GetEmulator().Log(LogLevel::Info, "[D3D9] CreateDevice (" + std::to_string(w) + "x" + std::to_string(h) + ")");
             return 0;
         }},
     };

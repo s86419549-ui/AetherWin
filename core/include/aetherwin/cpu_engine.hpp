@@ -68,6 +68,7 @@ public:
     bool RestoreContext(const CpuContextSnapshot& snapshot);
 
     void RecordHleCall(const std::string& entry);
+    std::string BuildStateDump(const std::string& header, uint64_t fault_addr = 0, int access_size = 0) const;
     std::string BuildCrashReport(const std::string& reason, uint64_t fault_addr = 0, int access_size = 0) const;
 
     uc_engine* RawHandle() const noexcept { return uc_; }

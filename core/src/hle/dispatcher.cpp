@@ -269,12 +269,11 @@ bool HleDispatcher::DispatchStub(uint32_t stub_id, Emulator& emulator, CpuEngine
             eff_stack_args = ctx.OverriddenStackArgs();
         }
     } else {
-        std::string key = entry.dll + "!" + entry.name;
-        if (warned_unimplemented_.insert(key).second && logger_) {
-            std::ostringstream oss;
-            oss << "[HLE][WARN] Unimplemented API: " << key << " at IP=0x" << std::hex << ret_addr;
-            logger_(LogLevel::Warn, oss.str());
-        }
+        std::string key = "HLE:" + entry.dll + "!" + entry.name;
+        std::ostringstream oss;
+        oss << "[HLE][WARN] Unimplemented API: " << entry.dll << "!" << entry.name
+            << " at IP=0x" << std::hex << ret_addr;
+        emulator.LogOnceOrCount(LogLevel::Warn, key, oss.str());
         ret_val = 0;
     }
 

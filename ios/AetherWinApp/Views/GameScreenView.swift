@@ -34,6 +34,8 @@ struct GameScreenView: View {
     @State private var isPaused: Bool = false
     @State private var showSettings: Bool = false
     @State private var showLogs: Bool = false
+    @State private var showLogViewerSheet: Bool = false
+    @State private var activeLogURL: URL?
     @State private var logLines: [String] = []
     @State private var errorMessage: String?
     @State private var hasPhysicalController: Bool = false
@@ -85,7 +87,10 @@ struct GameScreenView: View {
         }
         .statusBarHidden(true)
         .onAppear { startEmulation() }
-        .onDisappear { runner.stop() }
+        .onDisappear {
+            runner.stop()
+            SessionLogger.shared.endSession()
+        }
         .onReceive(fpsTimer) { _ in
             fpsText = String(format: "%.1f FPS", runner.currentFPS)
             hasPhysicalController = !AetherWinRunner.connectedControllerNames().isEmpty
@@ -95,6 +100,9 @@ struct GameScreenView: View {
                 profile = updated
                 runner.applyInputProfileJSON(InputProfileStore.shared.encodeToJSONString(updated))
             }
+        }
+        .sheet(isPresented: $showLogViewerSheet) {
+            LogViewerView(initialURL: activeLogURL ?? SessionLogger.shared.latestLogURL)
         }
         .alert("起動エラー", isPresented: Binding(
             get: { errorMessage != nil },
@@ -155,6 +163,12 @@ struct GameScreenView: View {
                     .background(.ultraThinMaterial, in: Circle())
             }
 
+            Button { showLogViewerSheet = true } label: {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .padding(6)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+
             Button { showSettings = true } label: {
                 Image(systemName: "gamecontroller")
                     .padding(6)
@@ -183,18 +197,38 @@ struct GameScreenView: View {
     }
 
     private var logDrawer: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(Array(logLines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.green)
+        VStack(spacing: 4) {
+            HStack {
+                Text("ライブ診断ログ")
+                    .font(.caption2.bold())
+                    .foregroundStyle(.white.opacity(0.8))
+                Spacer()
+                Button {
+                    showLogViewerSheet = true
+                } label: {
+                    Label("詳細 / 共有", systemImage: "square.and.arrow.up")
+                        .font(.caption2.bold())
                 }
+                .buttonStyle(.bordered)
+                .tint(.cyan)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(8)
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(Array(logLines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.green)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+            }
         }
-        .frame(height: 130)
+        .frame(height: 150)
         .background(Color.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 10))
     }
 
@@ -294,19 +328,24 @@ struct GameScreenView: View {
     }
 
     private func startEmulation() {
+        activeLogURL = SessionLogger.shared.startSession(for: exeURL)
         runner.onLogMessage = { line in
             logLines.append(line)
             if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
         }
         runner.onProcessExited = { code in
-            logLines.append("[EXIT] Process exited with code \(code)")
+            let exitLine = "[EXIT] Process exited with code \(code)"
+            logLines.append(exitLine)
+            SessionLogger.shared.appendLine(exitLine)
         }
         runner.applyInputProfileJSON(InputProfileStore.shared.encodeToJSONString(profile))
         do {
             try runner.loadExecutable(atPath: exeURL.path)
             runner.start()
         } catch {
-            errorMessage = error.localizedDescription
+            let errText = error.localizedDescription
+            SessionLogger.shared.appendLine("[ERR] Launch failed: \(errText)")
+            errorMessage = errText
         }
     }
 }

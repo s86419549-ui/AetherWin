@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- **自動セッションログ書き出し & ネイティブクラッシュ記録 (`SessionLogger` / `AetherWinBridge.mm`)**:
+  - ゲーム起動ごとに `Documents/Logs/<ExeName>_YYYYMMDD_HHMMSS.log` と `Documents/Logs/latest.log` を生成・同期書き出し（最新 20 セッションを自動ローテーション保持）。
+  - `NSSetUncaughtExceptionHandler` および `SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL` シグナルハンドラを導入し、クラッシュ直前の簡易バックトレースを `latest.log` / セッションログ末尾へ `fsync` 追記する機構を追加。
+  - `LibraryView` のスキャン除外フォルダ一覧（`reservedDocsFolders`）へ `"logs"` を追加。
+- **コア診断トレーシング強化 (`core/`)**:
+  - `[BOOT]` ヘッダ（Exe パス・アーキテクチャ・`ImageBase`・`EntryPoint`・JIT 状態）をロード時に出力。
+  - 重複抑制・件数集約付きの構造化ログ（`[VFS][MISS]`, `[HLE][MISS]`, `[HLE][WARN]`/`[COM][WARN]` + 呼び出し元 IP、`[DIAG][SUMMARY]`）を追加。
+  - D3D8/D3D9 の `CreateDevice`, 初回 `CreateTexture`/`BeginScene`/`Present` および 60 フレーム毎の描画サマリ `[D3D][STATS]` を追加。
+  - `ExitProcess` / `CPU FAULT` 時の全レジスタ（x86/x86_64）・スタック上位 16 ワード・直近 64 件 HLE/COM 履歴ダンプを追加。
+- **アプリ内ログビューア & 1 タップ共有 UI (`LogViewerView.swift`)**:
+  - `LibraryView` ツールバーおよび `GameScreenView` HUD / ログドロワーからログ一覧表示、カテゴリフィルタ（`ALL` / `WARN+ERR` / `VFS` / `D3D`, `CustomSegmentedControl` 使用）、全文コピー、`ShareLink` による `.log` 共有に対応。
+- **テスト追加**: `tests/fixtures/diag_log_test.c` および `aetherwin_diag` スイートを追加（`ctest` 6/6 PASS）。
+
 ## [v0.3.0] - 2026-12-15
 
 ### Added

@@ -124,6 +124,7 @@ public:
     void BeginScene();
     void EndScene();
     void Present();
+    void NotifyTextureCreated(uint32_t width, uint32_t height, uint32_t format);
 
     void DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count);
     void DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t min_idx,
@@ -161,6 +162,11 @@ private:
     uint32_t behavior_flags_ = 0;
     uint32_t current_fvf_ = 0;
     bool frame_begun_ = false;
+    bool logged_first_begin_scene_ = false;
+    uint64_t present_count_ = 0;
+    uint64_t draw_calls_in_window_ = 0;
+    uint64_t total_draw_calls_ = 0;
+    uint32_t created_textures_ = 0;
 
     std::unordered_map<uint32_t, uint32_t> render_states_;
     std::array<std::shared_ptr<D3DTextureImpl>, 8> bound_textures_{};

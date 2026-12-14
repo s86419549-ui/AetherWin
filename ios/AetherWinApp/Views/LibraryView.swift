@@ -55,7 +55,7 @@ private enum LibraryIO {
         let fm = FileManager.default
         let gamesDir = gamesRootURL
         let docsDir = documentsURL
-        let reservedDocsFolders: Set<String> = ["games", "profiles", "inbox", "tmp", ".trash"]
+        let reservedDocsFolders: Set<String> = ["games", "profiles", "logs", "inbox", "tmp", ".trash"]
 
         var candidateFolders: [URL] = []
 
@@ -215,6 +215,7 @@ struct LibraryView: View {
     @State private var selectedLaunch: LaunchTarget?
     @State private var selectedExePickerGame: GameFolderEntry?
     @State private var selectedGameForMapping: GameFolderEntry?
+    @State private var showLogViewer = false
     @State private var connectedControllerCount: Int = 0
     @State private var importError: String?
 
@@ -302,6 +303,12 @@ struct LibraryView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        showLogViewer = true
+                    } label: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
+
+                    Button {
                         Task { await refreshLibrary() }
                     } label: {
                         Image(systemName: "arrow.clockwise")
@@ -371,6 +378,9 @@ struct LibraryView: View {
             }
             .sheet(item: $selectedGameForMapping) { game in
                 ControllerMappingView(gameName: game.folderName, exeURL: game.selectedExe.url)
+            }
+            .sheet(isPresented: $showLogViewer) {
+                LogViewerView()
             }
             .alert("インポートエラー", isPresented: Binding(
                 get: { importError != nil },

@@ -220,8 +220,18 @@ std::string FsPathToUtf8(const std::filesystem::path& p) {
 }
 
 uint64_t OpenVirtualFile(Emulator& emu, const std::filesystem::path& host_path,
-                         uint32_t desired_access, uint32_t creation_disp) {
+                         uint32_t desired_access, uint32_t creation_disp,
+                         const std::string& requested_path) {
+    auto log_vfs_miss = [&]() {
+        if (!requested_path.empty()) {
+            emu.LogOnceOrCount(
+                LogLevel::Warn,
+                "VFS_MISS:" + requested_path,
+                "[VFS][MISS] " + requested_path);
+        }
+    };
     if (host_path.empty()) {
+        log_vfs_miss();
         emu.SetLastError(3);  // ERROR_PATH_NOT_FOUND
         return 0;
     }
@@ -256,6 +266,7 @@ uint64_t OpenVirtualFile(Emulator& emu, const std::filesystem::path& host_path,
             break;
         case 3:  // OPEN_EXISTING
             if (!exists) {
+                log_vfs_miss();
                 emu.SetLastError(2);  // ERROR_FILE_NOT_FOUND
                 return 0;
             }
@@ -267,6 +278,7 @@ uint64_t OpenVirtualFile(Emulator& emu, const std::filesystem::path& host_path,
             break;
         case 5:  // TRUNCATE_EXISTING
             if (!exists) {
+                log_vfs_miss();
                 emu.SetLastError(2);
                 return 0;
             }
@@ -307,6 +319,7 @@ uint64_t OpenVirtualFile(Emulator& emu, const std::filesystem::path& host_path,
     fh->writable = want_write;
     fh->stream.open(host_path, mode);
     if (!fh->stream.is_open()) {
+        log_vfs_miss();
         emu.SetLastError(2);
         return 0;
     }
@@ -512,7 +525,8 @@ void RegisterKernel32(Emulator& emu) {
         uint32_t disp = static_cast<uint32_t>(ctx.Arg(4));
         bool for_create = (disp == 1 || disp == 2 || disp == 4);
         auto host_path = ctx.GetEmulator().Vfs().ResolveCp932Path(cp932, for_create);
-        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp);
+        std::string req_utf8 = Cp932ToUtf8(cp932);
+        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp, req_utf8);
         return h ? h : InvalidHandle(ctx);
     });
 
@@ -522,7 +536,7 @@ void RegisterKernel32(Emulator& emu) {
         uint32_t disp = static_cast<uint32_t>(ctx.Arg(4));
         bool for_create = (disp == 1 || disp == 2 || disp == 4);
         auto host_path = ctx.GetEmulator().Vfs().ResolvePath(utf8, for_create);
-        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp);
+        uint64_t h = OpenVirtualFile(ctx.GetEmulator(), host_path, access, disp, utf8);
         return h ? h : InvalidHandle(ctx);
     });
 
@@ -947,10 +961,15 @@ void RegisterKernel32(Emulator& emu) {
             }
         }
         {
-            std::string rec = "GetProcAddress(" + HleDispatcher::NormalizeDllName(dll) + "!" + func + ")";
+            std::string full = HleDispatcher::NormalizeDllName(dll) + "!" + func;
+            std::string rec = "GetProcAddress(" + full + ")";
             if (stub == 0) {
                 rec += " -> NULL [UNIMPL]";
                 ctx.GetEmulator().SetLastError(127);  // ERROR_PROC_NOT_FOUND
+                ctx.GetEmulator().LogOnceOrCount(
+                    LogLevel::Warn,
+                    "HLE_MISS:" + full,
+                    "[HLE][MISS] " + full);
             } else {
                 char buf[32];
                 std::snprintf(buf, sizeof(buf), " -> 0x%llx", static_cast<unsigned long long>(stub));

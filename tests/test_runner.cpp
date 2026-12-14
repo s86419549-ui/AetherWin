@@ -396,6 +396,63 @@ void RunSuiteD3d8() {
           "d3d8 output verified (" + console_out + ")");
 }
 
+void RunSuiteDiag() {
+    std::cout << "=== Running Suite Diagnostic Logging ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "diag_log_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_diag";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    aetherwin::EmulatorConfig cfg;
+    cfg.jit_status = "TestJIT(CS_DEBUGGED=1)";
+    emu.Configure(cfg);
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel /*lvl*/, const std::string& msg) {
+        logs.push_back(msg);
+    });
+
+    auto count_logs_containing = [&](const std::string& needle) -> size_t {
+        size_t n = 0;
+        for (const auto& l : logs) {
+            if (l.find(needle) != std::string::npos) ++n;
+        }
+        return n;
+    };
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "diag LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "diag RunToExit");
+    Check(emu.ExitCode() == 7, "diag ExitCode == 7 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("DIAG_TEST_OK") != std::string::npos, "diag console output DIAG_TEST_OK");
+
+    Check(count_logs_containing("[BOOT] Exe=") == 1, "diag [BOOT] header logged once");
+    Check(count_logs_containing("JIT=TestJIT(CS_DEBUGGED=1)") == 1, "diag [BOOT] includes JIT status");
+    Check(count_logs_containing("[LOADER] Unimplemented IAT imports") == 1, "diag [LOADER] logged");
+    Check(count_logs_containing("[VFS][MISS] missing_resource.dat") == 1, "diag [VFS][MISS] deduplicated to 1");
+    Check(count_logs_containing("[DIAG][SUMMARY] VFS_MISS:missing_resource.dat total=3") == 1, "diag [DIAG][SUMMARY] count=3");
+    Check(count_logs_containing("[HLE][MISS] kernel32.dll!NonExistentDiagFunc") == 1, "diag [HLE][MISS] logged");
+    Check(count_logs_containing("[D3D9] CreateDevice (640x480)") == 1, "diag [D3D9] CreateDevice logged");
+    Check(count_logs_containing("[D3D] First CreateTexture (64x64") == 1, "diag [D3D] First CreateTexture logged");
+    Check(count_logs_containing("[D3D] First BeginScene") == 1, "diag [D3D] First BeginScene logged");
+    Check(count_logs_containing("[D3D] First Present (640x480") == 1, "diag [D3D] First Present logged");
+    Check(count_logs_containing("[EXIT] ExitProcess(code=7)") == 1, "diag [EXIT] dump logged");
+    Check(count_logs_containing("Stack top 16 words:") == 1, "diag stack top 16 words logged");
+    Check(count_logs_containing("Recent HLE calls") == 1, "diag recent HLE calls logged");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -420,6 +477,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "d3d8" || suite == "all") {
         RunSuiteD3d8();
+    }
+    if (suite == "diag" || suite == "all") {
+        RunSuiteDiag();
     }
 
     return g_failed ? 1 : 0;

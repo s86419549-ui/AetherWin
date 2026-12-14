@@ -23,6 +23,7 @@ struct EmulatorConfig {
     bool deterministic_clock = false;
     uint64_t virtual_ticks_ms = 0;
     std::string command_line;
+    std::string jit_status;
 };
 
 class Emulator {
@@ -46,6 +47,8 @@ public:
     void NotifyFrameBoundary();
     void EmitConsoleOutput(const std::string& text);
     void Log(LogLevel level, const std::string& msg) const;
+    void LogOnceOrCount(LogLevel level, const std::string& category_key, const std::string& message);
+    void EmitDiagnosticSummary();
 
     bool HasExited() const noexcept { return exited_; }
     bool HasFaulted() const noexcept { return faulted_; }
@@ -125,6 +128,14 @@ private:
     std::vector<bool> tls_allocated_;
     std::vector<uint64_t> tls_values_;
     std::unordered_map<std::string, std::shared_ptr<void>> state_objects_;
+
+    struct DiagCounter {
+        LogLevel level = LogLevel::Warn;
+        uint64_t count = 0;
+    };
+    std::unordered_map<std::string, DiagCounter> diag_counts_;
+    bool diag_summary_emitted_ = false;
+    bool exit_dump_emitted_ = false;
 };
 
 }  // namespace aetherwin

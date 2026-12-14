@@ -28,6 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)prepareJITPool;
 + (NSString *)jitStatusDetail;
 + (int32_t)currentProcessID;
++ (void)installCrashHandlersWithLatestLogPath:(NSString *)latestLogPath;
++ (void)setActiveSessionLogPath:(nullable NSString *)sessionLogPath latestLogPath:(NSString *)latestLogPath;
++ (void)appendLogLineToActiveFiles:(NSString *)line;
 + (nullable NSString *)detectPEArchitectureAtPath:(NSString *)exePath;
 + (NSArray<NSString *> *)connectedControllerNames;
 + (BOOL)isPhysicalKeyboardConnected;

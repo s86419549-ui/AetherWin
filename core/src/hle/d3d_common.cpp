@@ -123,6 +123,10 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z) {
 }
 
 void D3DDeviceState::BeginScene() {
+    if (!logged_first_begin_scene_) {
+        logged_first_begin_scene_ = true;
+        emu_.Log(LogLevel::Info, "[D3D] First BeginScene");
+    }
     if (!frame_begun_) {
         if (auto* rb = emu_.RenderBackend()) {
             rb->BeginFrame(1, 0xFF000000U, 1.0f);
@@ -134,7 +138,30 @@ void D3DDeviceState::BeginScene() {
 void D3DDeviceState::EndScene() {
 }
 
+void D3DDeviceState::NotifyTextureCreated(uint32_t width, uint32_t height, uint32_t format) {
+    ++created_textures_;
+    if (created_textures_ == 1) {
+        emu_.Log(LogLevel::Info,
+                 "[D3D] First CreateTexture (" + std::to_string(width) + "x" +
+                     std::to_string(height) + ", fmt=" + std::to_string(format) + ")");
+    }
+}
+
 void D3DDeviceState::Present() {
+    ++present_count_;
+    if (present_count_ == 1) {
+        emu_.Log(LogLevel::Info,
+                 "[D3D] First Present (" + std::to_string(vp_w_) + "x" + std::to_string(vp_h_) +
+                     ", DrawCalls=" + std::to_string(draw_calls_in_window_) +
+                     ", ActiveTextures=" + std::to_string(created_textures_) + ")");
+    } else if (present_count_ % 60 == 0) {
+        emu_.Log(LogLevel::Info,
+                 "[D3D][STATS] Present=" + std::to_string(present_count_) +
+                     " DrawCalls=" + std::to_string(draw_calls_in_window_) +
+                     " (total=" + std::to_string(total_draw_calls_) + ")" +
+                     " ActiveTextures=" + std::to_string(created_textures_));
+        draw_calls_in_window_ = 0;
+    }
     if (auto* rb = emu_.RenderBackend()) {
         rb->EndFrameAndPresent();
     }
@@ -312,6 +339,8 @@ void D3DDeviceState::DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, ui
     cmd.viewport_height = vp_h_;
     cmd.mvp = ComputeMvp();
     rb->SubmitDrawCommand(cmd);
+    ++draw_calls_in_window_;
+    ++total_draw_calls_;
 }
 
 void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t /*min_idx*/,
@@ -349,6 +378,8 @@ void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_verte
     cmd.viewport_height = vp_h_;
     cmd.mvp = ComputeMvp();
     rb->SubmitDrawCommand(cmd);
+    ++draw_calls_in_window_;
+    ++total_draw_calls_;
 }
 
 void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
@@ -376,6 +407,8 @@ void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
     cmd.viewport_height = vp_h_;
     cmd.mvp = ComputeMvp();
     rb->SubmitDrawCommand(cmd);
+    ++draw_calls_in_window_;
+    ++total_draw_calls_;
 }
 
 void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_idx*/, uint32_t num_verts,
@@ -407,6 +440,8 @@ void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_i
     cmd.viewport_height = vp_h_;
     cmd.mvp = ComputeMvp();
     rb->SubmitDrawCommand(cmd);
+    ++draw_calls_in_window_;
+    ++total_draw_calls_;
 }
 
 void D3DDeviceState::ConvertTextureToRgba8888(uint32_t d3dfmt, const uint8_t* src, uint32_t pitch,

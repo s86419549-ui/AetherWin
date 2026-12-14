@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <sstream>
 
 #include "aetherwin/hle/com_bridge.hpp"
 #include "aetherwin/hle/crt.hpp"
@@ -73,6 +74,9 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     last_error_ = 0;
     handles_.Clear();
     state_objects_.clear();
+    diag_counts_.clear();
+    diag_summary_emitted_ = false;
+    exit_dump_emitted_ = false;
     dispatcher_.Reset();
     std::fill(tls_allocated_.begin(), tls_allocated_.end(), false);
     std::fill(tls_values_.begin(), tls_values_.end(), 0);
@@ -117,6 +121,18 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     if (!PeLoader::Load(bytes, memory_, dispatcher_, loaded_image_)) {
         out_error = loaded_image_.error_message;
         return false;
+    }
+
+    {
+        auto u8 = exe_path_.u8string();
+        std::string exe_utf8(reinterpret_cast<const char*>(u8.data()), u8.size());
+        std::ostringstream boot;
+        boot << "[BOOT] Exe=" << exe_utf8
+             << " Arch=" << (loaded_image_.arch == Arch::X86_64 ? "PE32+ (64-bit x86_64)" : "PE32 (32-bit x86)")
+             << " ImageBase=0x" << std::hex << loaded_image_.image_base
+             << " EntryPoint=0x" << loaded_image_.entry_point
+             << " JIT=" << (config_.jit_status.empty() ? "Host/Default" : config_.jit_status);
+        Log(LogLevel::Info, boot.str());
     }
 
     if (loaded_image_.unimplemented_imports.empty()) {
@@ -170,6 +186,7 @@ bool Emulator::RunToExit(uint32_t max_hle_steps) {
                                : cpu_.GetReg(UC_X86_REG_EAX);
             exit_code_ = static_cast<uint32_t>(ret);
             exited_ = true;
+            EmitDiagnosticSummary();
             break;
         }
         RunStopReason reason = cpu_.RunUntil(ip, sentinel);
@@ -178,6 +195,7 @@ bool Emulator::RunToExit(uint32_t max_hle_steps) {
             cpu_.ClearPendingStub();
             if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
                 faulted_ = true;
+                EmitDiagnosticSummary();
                 break;
             }
         } else if (reason == RunStopReason::ReachedUntil) {
@@ -186,9 +204,11 @@ bool Emulator::RunToExit(uint32_t max_hle_steps) {
                                : cpu_.GetReg(UC_X86_REG_EAX);
             exit_code_ = static_cast<uint32_t>(ret);
             exited_ = true;
+            EmitDiagnosticSummary();
             break;
         } else if (reason == RunStopReason::Fault) {
             faulted_ = true;
+            EmitDiagnosticSummary();
             break;
         } else if (reason == RunStopReason::Stopped) {
             if (!running_) break;
@@ -213,6 +233,7 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
                                : cpu_.GetReg(UC_X86_REG_EAX);
             exit_code_ = static_cast<uint32_t>(ret);
             exited_ = true;
+            EmitDiagnosticSummary();
             break;
         }
         RunStopReason reason = cpu_.RunUntil(ip, sentinel);
@@ -221,6 +242,7 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
             cpu_.ClearPendingStub();
             if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
                 faulted_ = true;
+                EmitDiagnosticSummary();
                 break;
             }
         } else if (reason == RunStopReason::ReachedUntil) {
@@ -229,9 +251,11 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
                                : cpu_.GetReg(UC_X86_REG_EAX);
             exit_code_ = static_cast<uint32_t>(ret);
             exited_ = true;
+            EmitDiagnosticSummary();
             break;
         } else if (reason == RunStopReason::Fault) {
             faulted_ = true;
+            EmitDiagnosticSummary();
             break;
         } else if (reason == RunStopReason::Stopped) {
             if (!running_) break;
@@ -320,7 +344,47 @@ void Emulator::NotifyExitProcess(uint32_t exit_code) {
     exit_code_ = exit_code;
     exited_ = true;
     running_ = false;
+    EmitDiagnosticSummary();
+    if (!exit_dump_emitted_) {
+        exit_dump_emitted_ = true;
+        Log(LogLevel::Info, cpu_.BuildStateDump("[EXIT] ExitProcess(code=" + std::to_string(exit_code) + ")"));
+    }
     cpu_.RequestStop();
+}
+
+void Emulator::LogOnceOrCount(LogLevel level, const std::string& category_key, const std::string& message) {
+    auto& entry = diag_counts_[category_key];
+    if (entry.count == 0) {
+        entry.level = level;
+        entry.count = 1;
+        Log(level, message);
+    } else {
+        ++entry.count;
+    }
+}
+
+void Emulator::EmitDiagnosticSummary() {
+    if (diag_summary_emitted_) {
+        return;
+    }
+    diag_summary_emitted_ = true;
+    std::vector<std::pair<std::string, DiagCounter>> repeated;
+    for (const auto& kv : diag_counts_) {
+        if (kv.second.count > 1) {
+            repeated.emplace_back(kv.first, kv.second);
+        }
+    }
+    if (repeated.empty()) {
+        return;
+    }
+    std::sort(repeated.begin(), repeated.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& kv : repeated) {
+        std::ostringstream oss;
+        oss << "[DIAG][SUMMARY] " << kv.first << " total=" << kv.second.count
+            << " (suppressed=" << (kv.second.count - 1) << ")";
+        Log(kv.second.level, oss.str());
+    }
 }
 
 void Emulator::NotifyFrameBoundary() {

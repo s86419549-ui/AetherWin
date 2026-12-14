@@ -1,5 +1,7 @@
 #include "aetherwin/hle/com_bridge.hpp"
 
+#include <sstream>
+
 #include "aetherwin/emulator.hpp"
 
 namespace aetherwin::hle {
@@ -35,7 +37,11 @@ uint64_t ComObjectStore::CreateObject(Emulator& emu, const std::string& iface_na
             HleHandler fn = m.handler;
             if (!fn) {
                 fn = [iface_name, mname](HleContext& ctx) -> uint64_t {
-                    ctx.GetEmulator().Log(LogLevel::Warn, "[COM][WARN] Unimplemented " + iface_name + "::" + mname);
+                    std::ostringstream oss;
+                    oss << "[COM][WARN] Unimplemented " << iface_name << "::" << mname
+                        << " at IP=0x" << std::hex << ctx.CallerReturnAddress();
+                    ctx.GetEmulator().LogOnceOrCount(
+                        LogLevel::Warn, "COM:" + iface_name + "::" + mname, oss.str());
                     return 0;  // S_OK
                 };
             }

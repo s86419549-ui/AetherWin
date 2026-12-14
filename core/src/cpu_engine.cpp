@@ -424,15 +424,15 @@ bool CpuEngine::RestoreContext(const CpuContextSnapshot& snapshot) {
 }
 
 void CpuEngine::RecordHleCall(const std::string& entry) {
-    if (recent_hle_calls_.size() >= 32) {
+    if (recent_hle_calls_.size() >= 64) {
         recent_hle_calls_.pop_front();
     }
     recent_hle_calls_.push_back(entry);
 }
 
-std::string CpuEngine::BuildCrashReport(const std::string& reason, uint64_t fault_addr, int access_size) const {
+std::string CpuEngine::BuildStateDump(const std::string& header, uint64_t fault_addr, int access_size) const {
     std::ostringstream oss;
-    oss << "[CPU FAULT] " << reason;
+    oss << header;
     if (fault_addr != 0) {
         oss << " addr=0x" << std::hex << fault_addr << " size=" << std::dec << access_size;
     }
@@ -449,10 +449,11 @@ std::string CpuEngine::BuildCrashReport(const std::string& reason, uint64_t faul
             << " EDX=0x" << GetReg(UC_X86_REG_EDX) << "\n"
             << "  ESI=0x" << GetReg(UC_X86_REG_ESI)
             << " EDI=0x" << GetReg(UC_X86_REG_EDI)
-            << " FS=0x" << GetReg(UC_X86_REG_FS) << "\n";
+            << " FS=0x" << GetReg(UC_X86_REG_FS)
+            << " EFLAGS=0x" << GetReg(UC_X86_REG_EFLAGS) << "\n";
         uint64_t sp = GetSP();
-        oss << "  Stack top 8 words:";
-        for (int i = 0; i < 8; ++i) {
+        oss << "  Stack top 16 words:";
+        for (int i = 0; i < 16; ++i) {
             oss << " [" << std::dec << (i * 4) << "]=0x" << std::hex << mem_->ReadU32(sp + i * 4);
         }
         oss << "\n";
@@ -468,10 +469,18 @@ std::string CpuEngine::BuildCrashReport(const std::string& reason, uint64_t faul
             << "  RSI=0x" << GetReg(UC_X86_REG_RSI)
             << " RDI=0x" << GetReg(UC_X86_REG_RDI)
             << " R8=0x" << GetReg(UC_X86_REG_R8)
-            << " R9=0x" << GetReg(UC_X86_REG_R9) << "\n";
+            << " R9=0x" << GetReg(UC_X86_REG_R9) << "\n"
+            << "  R10=0x" << GetReg(UC_X86_REG_R10)
+            << " R11=0x" << GetReg(UC_X86_REG_R11)
+            << " R12=0x" << GetReg(UC_X86_REG_R12)
+            << " R13=0x" << GetReg(UC_X86_REG_R13) << "\n"
+            << "  R14=0x" << GetReg(UC_X86_REG_R14)
+            << " R15=0x" << GetReg(UC_X86_REG_R15)
+            << " GS=0x" << GetReg(UC_X86_REG_GS)
+            << " RFLAGS=0x" << GetReg(UC_X86_REG_EFLAGS) << "\n";
         uint64_t sp = GetSP();
-        oss << "  Stack top 8 qwords:";
-        for (int i = 0; i < 8; ++i) {
+        oss << "  Stack top 16 qwords:";
+        for (int i = 0; i < 16; ++i) {
             oss << " [" << std::dec << (i * 8) << "]=0x" << std::hex << mem_->ReadU64(sp + i * 8);
         }
         oss << "\n";
@@ -482,6 +491,10 @@ std::string CpuEngine::BuildCrashReport(const std::string& reason, uint64_t faul
         oss << "    - " << call << "\n";
     }
     return oss.str();
+}
+
+std::string CpuEngine::BuildCrashReport(const std::string& reason, uint64_t fault_addr, int access_size) const {
+    return BuildStateDump("[CPU FAULT] " + reason, fault_addr, access_size);
 }
 
 bool CpuEngine::OnUnmappedMem(uc_engine* /*uc*/, int type, uint64_t addr, int size, int64_t /*value*/, void* user_data) {

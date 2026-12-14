@@ -44,6 +44,7 @@ public:
     uint32_t OverriddenStackArgs() const noexcept { return override_stack_args_; }
 
     uint64_t CallGuestFunction(uint64_t addr, const std::vector<uint64_t>& args);
+    uint64_t CallerReturnAddress() const { return memory_.ReadPointer(sp_); }
 
     Emulator& GetEmulator() noexcept { return emulator_; }
     CpuEngine& Cpu() noexcept { return cpu_; }
