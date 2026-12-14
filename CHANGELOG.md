@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [v0.4.0] - 2026-12-15
 
 ### Added
 - **自動セッションログ書き出し & ネイティブクラッシュ記録 (`SessionLogger` / `AetherWinBridge.mm`)**:
