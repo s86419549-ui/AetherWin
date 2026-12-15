@@ -7,6 +7,7 @@
 - **途中確認なしで完走すること**: 設計・実装・ビルド・Windows ローカル自動テスト・バグ修正・iOS 実装・GitHub Actions 構築・README/リリース整備まで、ユーザーへの中間確認で止まらず最後まで自律的にやり切る。
 - **仕様書の分割参照ルール**: 実装に入る前に必ず `docs/SPEC.md` を読み、各フェーズの実装直前に対応する専門仕様書を全文読み込むこと（記憶や推測で実装しない）。
 - **README・自動リリース仕様書の必須読み込みと同期**: 機能追加・バグ修正・ビルド/CI 設定変更・リリース作業を行う際は、必ず **`docs/README_SPEC.md`** および **`docs/RELEASE_SPEC.md`** を読み込み、変更内容に合わせて `README.md`、`CHANGELOG.md`、`.github/workflows/release-ios.yml` を仕様通りに最新状態へ同期すること。
+- **ビルド➡自動リリース完走ルール（ユーザー指示に基づく恒久ルール）**: 機能追加・バグ修正・ビルド/CI 設定変更を行った際は、Windows ローカルビルドおよび全自動テスト合格を確認した直後に、`CHANGELOG.md` の次期 SemVer 見出し（`## [vX.Y.Z] - YYYY-MM-DD`）・`README.md`・`ios/project.yml`（`CFBundleShortVersionString` / `CFBundleVersion`）を最新化し、コミット → `main` push → SemVer タグ作成・push → GitHub Actions（`release-ios.yml`）の iOS ARM64 IPA ビルド＆GitHub Release 公開完了確認 → `dist/` への成果物取得までをユーザー確認なしで自動完走すること。
 - **手抜き・プレースホルダ禁止**: `// TODO`、空関数、ダミー値返却によるテスト通過偽装を厳禁とする。すべての受け入れテストが実際の `.exe` 実行で PASS するまで実装・修正を繰り返すこと。
 - ユーザーへの報告は日本語で行うこと。
 
@@ -56,3 +57,4 @@
 3. `ios/` 配下の SwiftUI / ObjC++ / Metal コード、`ios/project.yml`、`.github/workflows/build-ios.yml` が `docs/IOS_UI_BUILD_SPEC.md` の仕様を過不足なく満たしている。
 4. `README.md` と `CHANGELOG.md` が `docs/README_SPEC.md` に準拠し、最新の実装およびテスト結果と完全に一致している。
 5. `.github/workflows/release-ios.yml` が `docs/RELEASE_SPEC.md` に準拠し、`build-ios.yml` と同一のビルド構成・`permissions: contents: write`・`AetherWin-${VERSION}-unsigned.ipa` / `SHA256SUMS.txt` 生成・冪等リリース公開を満たしている。
+6. 変更コミットの `main` push、SemVer タグ作成・push、`release-ios.yml` の iOS ARM64 IPA ビルド＆GitHub Release 公開成功、および `dist/` へのリリース成果物取得・SHA-256 検証が完了している。

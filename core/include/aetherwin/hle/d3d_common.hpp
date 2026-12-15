@@ -26,6 +26,7 @@ constexpr uint32_t kD3dFvfTexCountMask = 0x0F00U;
 constexpr uint32_t kD3dFvfTexCountShift = 8U;
 
 // D3DFORMAT constants
+constexpr uint32_t kD3dFmtUnknown = 0;
 constexpr uint32_t kD3dFmtR8G8B8 = 20;
 constexpr uint32_t kD3dFmtA8R8G8B8 = 21;
 constexpr uint32_t kD3dFmtX8R8G8B8 = 22;
@@ -33,6 +34,12 @@ constexpr uint32_t kD3dFmtR5G6B5 = 23;
 constexpr uint32_t kD3dFmtX1R5G5B5 = 24;
 constexpr uint32_t kD3dFmtA1R5G5B5 = 25;
 constexpr uint32_t kD3dFmtA4R4G4B4 = 26;
+constexpr uint32_t kD3dFmtA8 = 28;
+constexpr uint32_t kD3dFmtX4R4G4B4 = 30;
+constexpr uint32_t kD3dFmtA8B8G8R8 = 32;
+constexpr uint32_t kD3dFmtX8B8G8R8 = 33;
+constexpr uint32_t kD3dFmtL8 = 50;
+constexpr uint32_t kD3dFmtA8L8 = 51;
 
 // D3DRENDERSTATETYPE constants
 constexpr uint32_t kD3dRsZEnable = 7;
@@ -41,11 +48,24 @@ constexpr uint32_t kD3dRsAlphaTestEnable = 15;
 constexpr uint32_t kD3dRsSrcBlend = 19;
 constexpr uint32_t kD3dRsDestBlend = 20;
 constexpr uint32_t kD3dRsAlphaRef = 24;
+constexpr uint32_t kD3dRsAlphaFunc = 25;
 constexpr uint32_t kD3dRsAlphaBlendEnable = 27;
 constexpr uint32_t kD3dRsFogEnable = 28;
 constexpr uint32_t kD3dRsFogColor = 34;
 constexpr uint32_t kD3dRsFogStart = 36;
 constexpr uint32_t kD3dRsFogEnd = 37;
+constexpr uint32_t kD3dRsTextureFactor = 60;
+constexpr uint32_t kD3dRsBlendOp = 171;
+
+// D3DTEXTURESTAGESTATETYPE constants
+constexpr uint32_t kD3dTssColorOp = 1;
+constexpr uint32_t kD3dTssColorArg1 = 2;
+constexpr uint32_t kD3dTssColorArg2 = 3;
+constexpr uint32_t kD3dTssAlphaOp = 4;
+constexpr uint32_t kD3dTssAlphaArg1 = 5;
+constexpr uint32_t kD3dTssAlphaArg2 = 6;
+constexpr uint32_t kD3dTssAddressU = 13;
+constexpr uint32_t kD3dTssAddressV = 14;
 
 struct D3DTextureImpl {
     uint32_t width = 0;
@@ -53,6 +73,7 @@ struct D3DTextureImpl {
     uint32_t format = kD3dFmtA8R8G8B8;
     uint32_t pitch = 0;
     uint64_t guest_lock_buf = 0;
+    uint64_t owner_device_com = 0;
     TextureHandle backend_handle = 0;
     bool locked = false;
     std::vector<uint8_t> rgba_cache;
@@ -75,6 +96,7 @@ struct D3DSurfaceImpl {
     uint64_t guest_lock_buf = 0;
     bool is_backbuffer = false;
     bool is_render_target = false;
+    uint64_t owner_device_com = 0;
     std::shared_ptr<D3DTextureImpl> parent_tex;
     std::weak_ptr<D3DDeviceState> owner_device;
 };
@@ -93,6 +115,8 @@ public:
     uint32_t GetRenderState(uint32_t state) const;
 
     void SetTextureStageState(uint32_t stage, uint32_t type, uint32_t value);
+    uint32_t GetTextureStageState(uint32_t stage, uint32_t type) const;
+    void SetSamplerAddressMode(uint32_t stage, bool is_v, uint32_t value);
     void SetTexture(uint32_t stage, std::shared_ptr<D3DTextureImpl> tex);
     std::shared_ptr<D3DTextureImpl> GetTexture(uint32_t stage) const;
 
@@ -100,6 +124,7 @@ public:
     uint32_t GetFVF() const { return current_fvf_; }
 
     void SetTransform(uint32_t state, const std::array<float, 16>& mat);
+    void MultiplyTransform(uint32_t state, const std::array<float, 16>& mat);
     std::array<float, 16> GetTransform(uint32_t state) const;
 
     void SetViewport(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
@@ -136,6 +161,7 @@ public:
                               int32_t sx, int32_t sy, uint32_t copy_w, uint32_t copy_h,
                               int32_t dx, int32_t dy);
     void TraceFirstTexturedFrame(const std::string& detail);
+    void TraceFirstUntexturedFrame(const std::string& detail);
 
     void Clear(uint32_t flags, uint32_t argb, float z, uint32_t rect_count = 0);
     void BeginScene();
@@ -153,8 +179,14 @@ public:
 
     static uint32_t ComputeVertexCount(uint32_t prim_type, uint32_t prim_count);
     static uint32_t ComputeFvfStride(uint32_t fvf);
+    static uint32_t BytesPerPixel(uint32_t d3dfmt);
+    static bool IsSupportedFormat(uint32_t d3dfmt);
     static void ConvertTextureToRgba8888(uint32_t d3dfmt, const uint8_t* src, uint32_t pitch,
                                          uint32_t w, uint32_t h, std::vector<uint8_t>& out_rgba);
+    static void ConvertRgba8888ToTextureFormat(uint32_t d3dfmt, const uint8_t* rgba, uint32_t w, uint32_t h,
+                                               uint8_t* dst, uint32_t dst_pitch);
+    static void ScreenToMetalNdc(float x, float y, uint32_t width, uint32_t height,
+                                 float& out_ndc_x, float& out_ndc_y);
 
 private:
     BlendMode ResolveBlendMode() const;
@@ -197,8 +229,13 @@ private:
     bool frame_trace_active_ = false;
     bool frame_trace_done_ = false;
     uint32_t frame_trace_lines_ = 0;
+    bool untex_trace_done_ = false;
+    uint32_t untex_trace_lines_ = 0;
 
     std::unordered_map<uint32_t, uint32_t> render_states_;
+    std::array<std::unordered_map<uint32_t, uint32_t>, 8> tss_states_{};
+    std::array<uint32_t, 8> sampler_addr_u_{};
+    std::array<uint32_t, 8> sampler_addr_v_{};
     std::array<std::shared_ptr<D3DTextureImpl>, 8> bound_textures_{};
     std::array<StreamSourceBinding, 4> streams_{};
     std::shared_ptr<D3DBufferImpl> bound_ib_;

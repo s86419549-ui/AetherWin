@@ -125,6 +125,7 @@ bool CpuEngine::EnableSse() {
 
     uint32_t mxcsr = 0x1F80;
     uc_reg_write(uc_, UC_X86_REG_MXCSR, &mxcsr);
+    ResetFpuState(0x027F);
     return true;
 }
 
@@ -406,6 +407,61 @@ void CpuEngine::SetSt0F64(double val) {
         std::memcpy(fp80 + 8, &se, 2);
     }
     uc_reg_write(uc_, UC_X86_REG_ST0, fp80);
+}
+
+void CpuEngine::ResetFpuState(uint16_t fcw) {
+    if (!uc_) {
+        return;
+    }
+    uint16_t fsw = 0x0000;
+    uint16_t fptag = 0xFFFF;
+    uint32_t mxcsr = 0x1F80;
+    uc_reg_write(uc_, UC_X86_REG_FPCW, &fcw);
+    uc_reg_write(uc_, UC_X86_REG_FPSW, &fsw);
+    uc_reg_write(uc_, UC_X86_REG_FPTAG, &fptag);
+    uc_reg_write(uc_, UC_X86_REG_MXCSR, &mxcsr);
+}
+
+uint16_t CpuEngine::GetFpuControlWord() const {
+    uint16_t val = 0;
+    if (uc_) {
+        uc_reg_read(uc_, UC_X86_REG_FPCW, &val);
+    }
+    return val;
+}
+
+void CpuEngine::SetFpuControlWord(uint16_t fcw) {
+    if (uc_) {
+        uc_reg_write(uc_, UC_X86_REG_FPCW, &fcw);
+    }
+}
+
+uint16_t CpuEngine::GetFpuStatusWord() const {
+    uint16_t val = 0;
+    if (uc_) {
+        uc_reg_read(uc_, UC_X86_REG_FPSW, &val);
+    }
+    return val;
+}
+
+void CpuEngine::SetFpuStatusWord(uint16_t fsw) {
+    if (uc_) {
+        uc_reg_write(uc_, UC_X86_REG_FPSW, &fsw);
+    }
+}
+
+uint32_t CpuEngine::GetMxcsr() const {
+    uint32_t val = 0;
+    if (uc_) {
+        uc_reg_read(uc_, UC_X86_REG_MXCSR, &val);
+    }
+    return val;
+}
+
+void CpuEngine::SetMxcsr(uint32_t mxcsr) {
+    if (uc_) {
+        uc_reg_write(uc_, UC_X86_REG_MXCSR, &mxcsr);
+    }
 }
 
 CpuContextSnapshot CpuEngine::SaveContext() const {

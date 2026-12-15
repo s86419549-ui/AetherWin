@@ -2,6 +2,24 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.2] - 2026-12-15
+
+### Fixed
+- **x87/SSE FPU 制御ワード初期化 & `RaiseException(0xC000008F)` 無限発生の根絶**:
+  - `CpuEngine::EnableSse()` / `ResetFpuState()` で `UC_X86_REG_FPCW = 0x027F`（全 6 例外マスク有効）・`FPSW = 0`・`FPTAG = 0xFFFF`（全スタック空）・`MXCSR = 0x1F80` を初期化し、Unicorn `reg_reset` の `fpuc = 0` に起因する `STATUS_FLOAT_INEXACT_RESULT` (`0xC000008F`) 連発を根本解消。
+  - `IDirect3D8::CreateDevice` / `IDirect3D9::CreateDevice` で `D3DCREATE_FPU_PRESERVE` 無指定時に FPU マスクを `0x027F` / `0x1F80` へ再設定。
+  - `ucrtbase` HLE に `_control87` / `_controlfp` / `_controlfp_s` / `_fpreset` / `_statusfp` / `_status87` / `_clearfp` / `_clear87` を実装。
+  - `kernel32!RaiseException` に呼び出し元 IP・`fcw`・`mxcsr` 記録と `LogOnceOrCount` によるスロットリング集約を導入。
+- **D3D8 テクスチャ形式・再ロック保持 & 2D/3D 描画パイプライン修正**:
+  - `CopyRects` → `LockRect` 時のゲストロックバッファ再同期（`ConvertRgba8888ToTextureFormat`）およびクロスフォーマット `CopyRects`、ミップレベル > 0 バリデーション、`UpdateTexture`（Slot 29）、`GetDevice`、`CheckDeviceFormat` 厳密化、追加ピクセル形式（`X4R4G4B4`/`A8`/`L8`/`A8L8`/`A8B8G8R8`/`X8B8G8R8`）を実装。
+  - `D3DDeviceState` に `fog_start`/`fog_end` 転送、`SetTextureStageState` / `GetTextureStageState`、`D3DRS_TEXTUREFACTOR`、`D3DRS_ALPHAFUNC`、`D3DRS_BLENDOP`、`MultiplyTransform`、および `ComputeFvfStride` / `ParseVertices` の `0x00E` マスク判定を実装。
+  - `MetalRenderBackend.mm` / `Shaders.metal` で `drawable.texture` 実サイズベースの `MTLViewport` / `MTLScissorRect` 設定、Stage 0 テクスチャステージ合成、`eval_alpha_test`、`D3DBLEND` 全係数と `ADDRESSU`/`ADDRESSV` サンプラーキャッシュに対応。
+- **時間進行 & D3D フレーム境界ペーシング修正**:
+  - `Emulator::AdvanceVirtualClockMs` を `deterministic_clock` 時のみ有効化し、D3D デバイス有効時は `PeekMessage` 空時や `Sleep` で余計な `NotifyFrameBoundary()` スリープを挟まないよう修正。
+
+### Added
+- **テスト追加**: `tests/fixtures/fpu_d3d8_fix_test.c` および `aetherwin_fpu_d3d8` スイート（FPU 例外マスク、`D3DFMT_A4R4G4B4` 変換・再ロック、`XYZRHW` 座標変換、TSS/Fog/RaiseException スロットリング検証）を追加。
+
 ## [v0.4.1] - 2026-12-15
 
 ### Fixed

@@ -837,7 +837,9 @@ void RegisterKernel32(Emulator& emu) {
     d.Register("kernel32.dll", "Sleep", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         uint32_t ms = static_cast<uint32_t>(ctx.Arg(0));
         ctx.GetEmulator().AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
-        ctx.GetEmulator().NotifyFrameBoundary();
+        if (!ctx.GetEmulator().IsD3DDeviceActive()) {
+            ctx.GetEmulator().NotifyFrameBoundary();
+        }
         return 0;
     });
 
@@ -1473,10 +1475,20 @@ void RegisterKernel32(Emulator& emu) {
     });
 
     d.Register("kernel32.dll", "RaiseException", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "[RaiseException] code=0x%08X flags=0x%X",
-                      static_cast<uint32_t>(ctx.Arg(0)), static_cast<uint32_t>(ctx.Arg(1)));
-        ctx.GetEmulator().Log(LogLevel::Warn, buf);
+        uint32_t code = static_cast<uint32_t>(ctx.Arg(0));
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(1));
+        uint64_t caller = ctx.CallerReturnAddress();
+        uint16_t fcw = ctx.Cpu().GetFpuControlWord();
+        uint32_t mxcsr = ctx.Cpu().GetMxcsr();
+
+        char key[32];
+        std::snprintf(key, sizeof(key), "RAISE_EXC:0x%08X", code);
+
+        char buf[192];
+        std::snprintf(buf, sizeof(buf),
+                      "[RaiseException] code=0x%08X flags=0x%X caller=0x%llX fcw=0x%04X mxcsr=0x%08X",
+                      code, flags, static_cast<unsigned long long>(caller), fcw, mxcsr);
+        ctx.GetEmulator().LogOnceOrCount(LogLevel::Warn, key, buf);
         return 0;
     });
 

@@ -45,6 +45,8 @@ public:
 
     void NotifyExitProcess(uint32_t exit_code);
     void NotifyFrameBoundary();
+    void SetD3DDeviceActive(bool active) noexcept { d3d_device_active_ = active; }
+    bool IsD3DDeviceActive() const noexcept { return d3d_device_active_; }
     void EmitConsoleOutput(const std::string& text);
     void Log(LogLevel level, const std::string& msg) const;
     void LogOnceOrCount(LogLevel level, const std::string& category_key, const std::string& message);
@@ -119,6 +121,7 @@ private:
     bool exited_ = false;
     bool faulted_ = false;
     bool frame_boundary_hit_ = false;
+    bool d3d_device_active_ = false;
     uint32_t exit_code_ = 0;
     uint32_t last_error_ = 0;
 

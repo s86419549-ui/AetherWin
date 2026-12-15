@@ -70,6 +70,7 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     faulted_ = false;
     running_ = false;
     frame_boundary_hit_ = false;
+    d3d_device_active_ = false;
     exit_code_ = 0;
     last_error_ = 0;
     handles_.Clear();
@@ -405,7 +406,9 @@ uint64_t Emulator::GetQpcCounter() {
 }
 
 void Emulator::AdvanceVirtualClockMs(uint64_t delta_ms) {
-    virtual_ms_ += delta_ms;
+    if (config_.deterministic_clock) {
+        virtual_ms_ += delta_ms;
+    }
 }
 
 uint32_t Emulator::AllocTlsSlot() {

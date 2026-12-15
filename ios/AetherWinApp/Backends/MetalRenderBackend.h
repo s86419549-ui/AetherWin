@@ -30,12 +30,16 @@ public:
     void EndFrameAndPresent() override;
 
 private:
-    id<MTLRenderPipelineState> GetOrCreatePipeline(bool is_2d_rhw, bool textured, BlendMode blend, MTLPixelFormat color_fmt);
+    id<MTLRenderPipelineState> GetOrCreatePipeline(bool is_2d_rhw, bool textured,
+                                                   bool alpha_blend, uint32_t src_blend,
+                                                   uint32_t dst_blend, uint32_t blend_op,
+                                                   MTLPixelFormat color_fmt);
+    id<MTLSamplerState> GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v);
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> command_queue_ = nil;
     id<MTLLibrary> shader_lib_ = nil;
-    id<MTLSamplerState> sampler_ = nil;
+    std::unordered_map<uint32_t, id<MTLSamplerState>> sampler_cache_;
     __weak MTKView *mtk_view_ = nil;
     id<MTKViewDelegate> delegate_ = nil;
 
@@ -53,7 +57,7 @@ private:
     std::vector<D3DDrawCommand> ready_cmds_;
     uint32_t ready_clear_argb_ = 0xFF000000U;
 
-    std::unordered_map<uint32_t, id<MTLRenderPipelineState>> pso_cache_;
+    std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pso_cache_;
 };
 
 }  // namespace aetherwin

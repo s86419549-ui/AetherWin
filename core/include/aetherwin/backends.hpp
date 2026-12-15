@@ -38,9 +38,23 @@ struct D3DDrawCommand {
     D3DPrimitiveKind primitive_type = D3DPrimitiveKind::TriangleList;
     bool is_2d_rhw = true;
     BlendMode blend_mode = BlendMode::Opaque;
+    bool alpha_blend_enable = false;
+    uint32_t src_blend = 5;   // D3DBLEND_SRCALPHA
+    uint32_t dst_blend = 6;   // D3DBLEND_INVSRCALPHA
+    uint32_t blend_op = 1;    // D3DBLENDOP_ADD
     TextureHandle texture = 0;
     bool alpha_test_enable = false;
     float alpha_ref = 0.0f;
+    uint32_t alpha_func = 7;  // D3DCMP_GREATEREQUAL
+    uint32_t texture_factor = 0xFFFFFFFFU;
+    uint32_t color_op = 4;    // D3DTOP_MODULATE
+    uint32_t color_arg1 = 2;  // D3DTA_TEXTURE
+    uint32_t color_arg2 = 1;  // D3DTA_CURRENT
+    uint32_t alpha_op = 4;    // D3DTOP_MODULATE
+    uint32_t alpha_arg1 = 2;  // D3DTA_TEXTURE
+    uint32_t alpha_arg2 = 1;  // D3DTA_CURRENT
+    uint32_t address_u = 1;   // D3DTADDRESS_WRAP
+    uint32_t address_v = 1;   // D3DTADDRESS_WRAP
     bool z_enable = false;
     bool z_write_enable = false;
     bool fog_enable = false;
@@ -51,6 +65,8 @@ struct D3DDrawCommand {
     uint32_t viewport_y = 0;
     uint32_t viewport_width = 640;
     uint32_t viewport_height = 480;
+    uint32_t backbuffer_width = 640;
+    uint32_t backbuffer_height = 480;
     std::array<float, 16> mvp = {
         1, 0, 0, 0,
         0, 1, 0, 0,

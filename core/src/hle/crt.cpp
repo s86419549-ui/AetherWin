@@ -285,6 +285,103 @@ std::shared_ptr<CrtFileObj> OpenCrtFile(Emulator& emu, const std::string& filena
     return obj;
 }
 
+constexpr uint32_t kMsvcSwInexact = 0x00000001U;
+constexpr uint32_t kMsvcSwUnderflow = 0x00000002U;
+constexpr uint32_t kMsvcSwOverflow = 0x00000004U;
+constexpr uint32_t kMsvcSwZerodivide = 0x00000008U;
+constexpr uint32_t kMsvcSwInvalid = 0x00000010U;
+constexpr uint32_t kMsvcSwDenormal = 0x00080000U;
+
+constexpr uint32_t kMsvcEmInexact = 0x00000001U;
+constexpr uint32_t kMsvcEmUnderflow = 0x00000002U;
+constexpr uint32_t kMsvcEmOverflow = 0x00000004U;
+constexpr uint32_t kMsvcEmZerodivide = 0x00000008U;
+constexpr uint32_t kMsvcEmInvalid = 0x00000010U;
+constexpr uint32_t kMsvcEmDenormal = 0x00080000U;
+
+constexpr uint32_t kMsvcRcMask = 0x00000300U;
+constexpr uint32_t kMsvcPcMask = 0x00030000U;
+constexpr uint32_t kMsvcPc64 = 0x00000000U;
+constexpr uint32_t kMsvcPc53 = 0x00010000U;
+constexpr uint32_t kMsvcPc24 = 0x00020000U;
+constexpr uint32_t kMsvcIcAffine = 0x00040000U;
+
+uint32_t X87FcwToMsvcCw(uint16_t fcw) {
+    uint32_t cw = 0;
+    if (fcw & 0x0001U) cw |= kMsvcEmInvalid;
+    if (fcw & 0x0002U) cw |= kMsvcEmDenormal;
+    if (fcw & 0x0004U) cw |= kMsvcEmZerodivide;
+    if (fcw & 0x0008U) cw |= kMsvcEmOverflow;
+    if (fcw & 0x0010U) cw |= kMsvcEmUnderflow;
+    if (fcw & 0x0020U) cw |= kMsvcEmInexact;
+
+    cw |= (static_cast<uint32_t>((fcw >> 10) & 0x3U) << 8) & kMsvcRcMask;
+
+    uint32_t pc = (fcw >> 8) & 0x3U;
+    if (pc == 0U) cw |= kMsvcPc24;
+    else if (pc == 2U) cw |= kMsvcPc53;
+    else cw |= kMsvcPc64;
+
+    if (fcw & 0x1000U) cw |= kMsvcIcAffine;
+    return cw;
+}
+
+uint16_t MsvcCwToX87Fcw(uint32_t cw, uint16_t base_fcw) {
+    uint16_t fcw = static_cast<uint16_t>((base_fcw & 0xE0C0U) | 0x0040U);
+    if (cw & kMsvcEmInvalid) fcw |= 0x0001U;
+    if (cw & kMsvcEmDenormal) fcw |= 0x0002U;
+    if (cw & kMsvcEmZerodivide) fcw |= 0x0004U;
+    if (cw & kMsvcEmOverflow) fcw |= 0x0008U;
+    if (cw & kMsvcEmUnderflow) fcw |= 0x0010U;
+    if (cw & kMsvcEmInexact) fcw |= 0x0020U;
+
+    uint16_t rc = static_cast<uint16_t>((cw & kMsvcRcMask) >> 8);
+    fcw |= static_cast<uint16_t>((rc & 0x3U) << 10);
+
+    uint32_t pc = cw & kMsvcPcMask;
+    if (pc == kMsvcPc24) {
+        // 00 << 8
+    } else if (pc == kMsvcPc53) {
+        fcw |= 0x0200U;
+    } else {
+        fcw |= 0x0300U;
+    }
+
+    if (cw & kMsvcIcAffine) {
+        fcw |= 0x1000U;
+    }
+    return fcw;
+}
+
+uint32_t ApplyControl87(CpuEngine& cpu, uint32_t new_val, uint32_t mask) {
+    uint16_t fcw = cpu.GetFpuControlWord();
+    uint32_t cur = X87FcwToMsvcCw(fcw);
+    uint32_t updated = (cur & ~mask) | (new_val & mask);
+    if (mask != 0) {
+        uint16_t new_fcw = MsvcCwToX87Fcw(updated, fcw);
+        cpu.SetFpuControlWord(new_fcw);
+
+        uint32_t mxcsr = cpu.GetMxcsr();
+        // Sync x87 exception mask bits (0..5) -> MXCSR bits (7..12) and RC (10..11) -> MXCSR (13..14)
+        mxcsr &= ~((0x3FU << 7) | (0x3U << 13));
+        mxcsr |= (static_cast<uint32_t>(new_fcw & 0x3FU) << 7);
+        mxcsr |= (static_cast<uint32_t>((new_fcw >> 10) & 0x3U) << 13);
+        cpu.SetMxcsr(mxcsr);
+    }
+    return updated;
+}
+
+uint32_t X87FswToMsvcSw(uint16_t fsw) {
+    uint32_t sw = 0;
+    if (fsw & 0x0001U) sw |= kMsvcSwInvalid;
+    if (fsw & 0x0002U) sw |= kMsvcSwDenormal;
+    if (fsw & 0x0004U) sw |= kMsvcSwZerodivide;
+    if (fsw & 0x0008U) sw |= kMsvcSwOverflow;
+    if (fsw & 0x0010U) sw |= kMsvcSwUnderflow;
+    if (fsw & 0x0020U) sw |= kMsvcSwInexact;
+    return sw;
+}
+
 }  // namespace
 
 void RegisterCrt(Emulator& emu) {
@@ -841,7 +938,37 @@ void RegisterCrt(Emulator& emu) {
     d.Register("ucrtbase.dll", "__setusermatherr", CallingConv::Cdecl, 0, [](HleContext&) -> uint64_t { return 0; });
     d.Register("ucrtbase.dll", "_set_new_mode", CallingConv::Cdecl, 0, [](HleContext&) -> uint64_t { return 0; });
     d.Register("ucrtbase.dll", "_configthreadlocale", CallingConv::Cdecl, 0, [](HleContext&) -> uint64_t { return 0; });
-    d.Register("ucrtbase.dll", "_controlfp_s", CallingConv::Cdecl, 0, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("ucrtbase.dll", "_control87", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        return ApplyControl87(ctx.Cpu(), static_cast<uint32_t>(ctx.Arg(0)), static_cast<uint32_t>(ctx.Arg(1)));
+    });
+    d.Register("ucrtbase.dll", "_controlfp", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        return ApplyControl87(ctx.Cpu(), static_cast<uint32_t>(ctx.Arg(0)),
+                              static_cast<uint32_t>(ctx.Arg(1)) & ~kMsvcEmDenormal);
+    });
+    d.Register("ucrtbase.dll", "_controlfp_s", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        uint64_t out_ptr = ctx.Arg(0);
+        uint32_t r = ApplyControl87(ctx.Cpu(), static_cast<uint32_t>(ctx.Arg(1)),
+                                    static_cast<uint32_t>(ctx.Arg(2)) & ~kMsvcEmDenormal);
+        if (out_ptr) ctx.Memory().WriteU32(out_ptr, r);
+        return 0;
+    });
+    d.Register("ucrtbase.dll", "_fpreset", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        ctx.Cpu().ResetFpuState(0x027F);
+        return 0;
+    });
+    auto statusfp_fn = [](HleContext& ctx) -> uint64_t {
+        return X87FswToMsvcSw(ctx.Cpu().GetFpuStatusWord());
+    };
+    d.Register("ucrtbase.dll", "_statusfp", CallingConv::Cdecl, 0, statusfp_fn);
+    d.Register("ucrtbase.dll", "_status87", CallingConv::Cdecl, 0, statusfp_fn);
+    auto clearfp_fn = [](HleContext& ctx) -> uint64_t {
+        uint16_t fsw = ctx.Cpu().GetFpuStatusWord();
+        uint32_t prev = X87FswToMsvcSw(fsw);
+        ctx.Cpu().SetFpuStatusWord(static_cast<uint16_t>(fsw & ~0x80FFU));
+        return prev;
+    };
+    d.Register("ucrtbase.dll", "_clearfp", CallingConv::Cdecl, 0, clearfp_fn);
+    d.Register("ucrtbase.dll", "_clear87", CallingConv::Cdecl, 0, clearfp_fn);
     d.Register("ucrtbase.dll", "__current_exception", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
         return GetCrtState(ctx.GetEmulator())->commode_addr;
     });

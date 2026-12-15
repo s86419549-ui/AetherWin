@@ -337,7 +337,9 @@ uint64_t PeekMessageImpl(HleContext& ctx) {
     if (st->msg_queue.empty()) {
         st->polled_this_frame = false;
         ctx.GetEmulator().AdvanceVirtualClockMs(16);
-        ctx.GetEmulator().NotifyFrameBoundary();
+        if (!ctx.GetEmulator().IsD3DDeviceActive()) {
+            ctx.GetEmulator().NotifyFrameBoundary();
+        }
         return 0;
     }
 

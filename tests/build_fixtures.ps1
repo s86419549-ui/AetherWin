@@ -74,4 +74,10 @@ if (Test-Path "$fixturesDir\d3d8_render_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_render_test_x86.exe`" /Fo:`"$OutDir\d3d8_render_test_x86.obj`" `"$fixturesDir\d3d8_render_test.c`" kernel32.lib"
 }
 
+# FPU mask + D3D8 A4R4G4B4 / XYZRHW / TSS / RaiseException throttle test x86 (/MT)
+if (Test-Path "$fixturesDir\fpu_d3d8_fix_test.c") {
+    Write-Output "Building fpu_d3d8_fix_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\fpu_d3d8_fix_test_x86.exe`" /Fo:`"$OutDir\fpu_d3d8_fix_test_x86.obj`" `"$fixturesDir\fpu_d3d8_fix_test.c`" kernel32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

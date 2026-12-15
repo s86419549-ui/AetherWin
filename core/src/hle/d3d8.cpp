@@ -26,18 +26,12 @@ float U32BitsToFloat(uint32_t bits) {
     return v;
 }
 
-uint32_t BytesPerPixelForD3d8Format(uint32_t fmt) {
-    switch (fmt) {
-        case kD3dFmtA4R4G4B4:
-        case kD3dFmtA1R5G5B5:
-        case kD3dFmtX1R5G5B5:
-        case kD3dFmtR5G6B5:
-            return 2;
-        case kD3dFmtR8G8B8:
-            return 3;
-        default:
-            return 4;
-    }
+void SyncGuestBufferFromRgbaCache(MemoryManager& mem, uint64_t buf, uint32_t fmt, uint32_t pitch,
+                                  uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba) {
+    if (!buf || rgba.size() < static_cast<size_t>(w) * h * 4) return;
+    std::vector<uint8_t> encoded(static_cast<size_t>(pitch) * h, 0);
+    D3DDeviceState::ConvertRgba8888ToTextureFormat(fmt, rgba.data(), w, h, encoded.data(), pitch);
+    mem.WriteBytes(buf, encoded.data(), encoded.size());
 }
 
 void WriteD3DCaps8(MemoryManager& mem, uint64_t ptr) {
@@ -130,7 +124,7 @@ bool ReadSurfaceRgba(Emulator& emu, const std::shared_ptr<D3DSurfaceImpl>& s, st
         }
         return false;
     }
-    if (src_pitch == 0) src_pitch = s->width * BytesPerPixelForD3d8Format(src_fmt);
+    if (src_pitch == 0) src_pitch = s->width * D3DDeviceState::BytesPerPixel(src_fmt);
     size_t raw_sz = static_cast<size_t>(src_pitch) * s->height;
     std::vector<uint8_t> raw(raw_sz);
     emu.Memory().ReadBytes(src_buf, raw.data(), raw_sz);
@@ -145,7 +139,7 @@ uint64_t ComputeLockRectOffset(const MemoryManager& mem, uint64_t pRect, uint32_
     int32_t top = static_cast<int32_t>(mem.ReadU32(pRect + 4));
     uint32_t cx = (left > 0) ? std::min<uint32_t>(static_cast<uint32_t>(left), w > 0 ? w - 1 : 0) : 0;
     uint32_t cy = (top > 0) ? std::min<uint32_t>(static_cast<uint32_t>(top), h > 0 ? h - 1 : 0) : 0;
-    return static_cast<uint64_t>(cy) * pitch + static_cast<uint64_t>(cx) * BytesPerPixelForD3d8Format(fmt);
+    return static_cast<uint64_t>(cy) * pitch + static_cast<uint64_t>(cx) * D3DDeviceState::BytesPerPixel(fmt);
 }
 
 uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) {
@@ -162,6 +156,14 @@ uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
     }};
     m[1] = {"AddRef", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }};
     m[2] = {"Release", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->Release(ctx.Arg(0)); }};
+    m[3] = {"GetDevice", 2, [](HleContext& ctx) -> uint64_t {
+        auto s = GetComStore(ctx.GetEmulator())->GetImpl<D3DSurfaceImpl>(ctx.Arg(0));
+        uint64_t ppdev = ctx.Arg(1);
+        if (!s || !ppdev) return 0x80070057ULL;
+        if (s->owner_device_com) GetComStore(ctx.GetEmulator())->AddRef(s->owner_device_com);
+        ctx.Memory().WritePointer(ppdev, s->owner_device_com);
+        return 0;
+    }};
     m[8] = {"GetDesc", 2, [](HleContext& ctx) -> uint64_t {
         auto s = GetComStore(ctx.GetEmulator())->GetImpl<D3DSurfaceImpl>(ctx.Arg(0));
         uint64_t p = ctx.Arg(1);
@@ -182,13 +184,17 @@ uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
             auto t = s->parent_tex;
             if (!t->guest_lock_buf) {
                 t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
+                if (!t->rgba_cache.empty()) {
+                    SyncGuestBufferFromRgbaCache(ctx.Memory(), t->guest_lock_buf, t->format, t->pitch,
+                                                 t->width, t->height, t->rgba_cache);
+                }
             }
             pitch = t->pitch;
             buf = t->guest_lock_buf;
             fmt = t->format;
         } else {
             if (s->pitch == 0) {
-                s->pitch = s->width * BytesPerPixelForD3d8Format(s->format);
+                s->pitch = s->width * D3DDeviceState::BytesPerPixel(s->format);
             }
             if (!s->guest_lock_buf) {
                 s->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(s->pitch) * s->height, true);
@@ -234,12 +240,21 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
     }};
     m[1] = {"AddRef", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }};
     m[2] = {"Release", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->Release(ctx.Arg(0)); }};
+    m[3] = {"GetDevice", 2, [](HleContext& ctx) -> uint64_t {
+        auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
+        uint64_t ppdev = ctx.Arg(1);
+        if (!t || !ppdev) return 0x80070057ULL;
+        if (t->owner_device_com) GetComStore(ctx.GetEmulator())->AddRef(t->owner_device_com);
+        ctx.Memory().WritePointer(ppdev, t->owner_device_com);
+        return 0;
+    }};
     m[7] = {"SetPriority", 2, [](HleContext&) -> uint64_t { return 0; }};
     m[8] = {"GetPriority", 1, [](HleContext&) -> uint64_t { return 0; }};
     m[9] = {"PreLoad", 1, [](HleContext&) -> uint64_t { return 0; }};
     m[10] = {"GetType", 1, [](HleContext&) -> uint64_t { return 3; }};  // D3DRTYPE_TEXTURE
     m[13] = {"GetLevelCount", 1, [](HleContext&) -> uint64_t { return 1; }};
     m[14] = {"GetLevelDesc", 3, [](HleContext& ctx) -> uint64_t {
+        if (static_cast<uint32_t>(ctx.Arg(1)) > 0) return 0x8876086CULL;  // D3DERR_INVALIDCALL
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         uint64_t p = ctx.Arg(2);
         if (t && p) {
@@ -248,6 +263,7 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         return 0;
     }};
     m[15] = {"GetSurfaceLevel", 3, [](HleContext& ctx) -> uint64_t {
+        if (static_cast<uint32_t>(ctx.Arg(1)) > 0) return 0x8876086CULL;
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         uint64_t ppsurf = ctx.Arg(2);
         if (!t || !ppsurf) return 0x80070057ULL;
@@ -256,17 +272,23 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         s->height = t->height;
         s->format = t->format;
         s->pitch = t->pitch;
+        s->owner_device_com = t->owner_device_com;
         s->parent_tex = t;
         ctx.Memory().WritePointer(ppsurf, CreateSurface8Com(ctx.GetEmulator(), s));
         return 0;
     }};
     m[16] = {"LockRect", 5, [](HleContext& ctx) -> uint64_t {
+        if (static_cast<uint32_t>(ctx.Arg(1)) > 0) return 0x8876086CULL;
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         uint64_t pLocked = ctx.Arg(2);
         uint64_t pRect = ctx.Arg(3);
         if (!t || !pLocked) return 0x80070057ULL;
         if (!t->guest_lock_buf) {
             t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
+            if (!t->rgba_cache.empty()) {
+                SyncGuestBufferFromRgbaCache(ctx.Memory(), t->guest_lock_buf, t->format, t->pitch,
+                                             t->width, t->height, t->rgba_cache);
+            }
         }
         uint64_t byte_off = ComputeLockRectOffset(ctx.Memory(), pRect, t->pitch, t->format, t->width, t->height);
         ctx.Memory().WriteU32(pLocked + 0, t->pitch);
@@ -274,6 +296,7 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         return 0;
     }};
     m[17] = {"UnlockRect", 2, [](HleContext& ctx) -> uint64_t {
+        if (static_cast<uint32_t>(ctx.Arg(1)) > 0) return 0x8876086CULL;
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         UploadTextureFromBuffer(ctx.GetEmulator(), t);
         return 0;
@@ -417,6 +440,7 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         s->format = kD3dFmtX8R8G8B8;
         s->pitch = s->width * 4;
         s->is_backbuffer = true;
+        s->owner_device_com = ctx.Arg(0);
         s->owner_device = dev;
         ctx.Memory().WritePointer(ppsurf, CreateSurface8Com(ctx.GetEmulator(), s));
         return 0;
@@ -425,13 +449,15 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         uint32_t w = std::max<uint32_t>(1, static_cast<uint32_t>(ctx.Arg(1)));
         uint32_t h = std::max<uint32_t>(1, static_cast<uint32_t>(ctx.Arg(2)));
         uint32_t fmt = static_cast<uint32_t>(ctx.Arg(5));
+        if (fmt == kD3dFmtUnknown) fmt = kD3dFmtA8R8G8B8;
         uint64_t pptex = ctx.Arg(7);
         if (!pptex) return 0x80070057ULL;
         auto tex = std::make_shared<D3DTextureImpl>();
         tex->width = w;
         tex->height = h;
         tex->format = fmt;
-        tex->pitch = w * BytesPerPixelForD3d8Format(fmt);
+        tex->pitch = w * D3DDeviceState::BytesPerPixel(fmt);
+        tex->owner_device_com = ctx.Arg(0);
         if (auto* rb = ctx.GetEmulator().RenderBackend()) {
             tex->backend_handle = rb->CreateTexture(w, h);
         }
@@ -476,8 +502,9 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         s->width = w;
         s->height = h;
         s->format = fmt;
-        s->pitch = w * BytesPerPixelForD3d8Format(fmt);
+        s->pitch = w * D3DDeviceState::BytesPerPixel(fmt);
         s->is_render_target = true;
+        s->owner_device_com = ctx.Arg(0);
         s->owner_device = dev;
         ctx.Memory().WritePointer(ppsurf, CreateSurface8Com(ctx.GetEmulator(), s));
         return 0;
@@ -493,7 +520,8 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         s->width = w;
         s->height = h;
         s->format = fmt;
-        s->pitch = w * BytesPerPixelForD3d8Format(fmt);
+        s->pitch = w * D3DDeviceState::BytesPerPixel(fmt);
+        s->owner_device_com = ctx.Arg(0);
         s->owner_device = dev;
         ctx.Memory().WritePointer(ppsurf, CreateSurface8Com(ctx.GetEmulator(), s));
         return 0;
@@ -554,12 +582,14 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         }
 
         if (dev) {
-            dev->TraceFirstTexturedFrame(
+            std::string copy_msg =
                 "CopyRects(" + std::to_string(src->width) + "x" + std::to_string(src->height) +
                 " fmt=" + std::to_string(src->format) + " -> " +
                 (dst->is_backbuffer ? "BackBuffer" : (dst->parent_tex ? "TextureSurface" : "ImageSurface")) +
                 " " + std::to_string(dst->width) + "x" + std::to_string(dst->height) +
-                " fmt=" + std::to_string(dst->format) + ", ops=" + std::to_string(ops.size()) + ")");
+                " fmt=" + std::to_string(dst->format) + ", ops=" + std::to_string(ops.size()) + ")";
+            dev->TraceFirstTexturedFrame(copy_msg);
+            dev->TraceFirstUntexturedFrame(copy_msg);
         }
 
         if (dst->is_backbuffer && dev) {
@@ -607,40 +637,16 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
                     rb->UpdateTexture(tex->backend_handle, tex->rgba_cache.data(), tex->width, tex->height);
                 }
             }
-            if (src->format == tex->format && src->guest_lock_buf && tex->guest_lock_buf) {
-                uint32_t bpp = BytesPerPixelForD3d8Format(tex->format);
-                for (const auto& op : ops) {
-                    for (uint32_t row = 0; row < op.ch; ++row) {
-                        int32_t sy = op.sy + static_cast<int32_t>(row);
-                        int32_t dy = op.dy + static_cast<int32_t>(row);
-                        if (sy < 0 || dy < 0 ||
-                            static_cast<uint32_t>(sy) >= src->height ||
-                            static_cast<uint32_t>(dy) >= tex->height) {
-                            continue;
-                        }
-                        uint32_t safe_w = op.cw;
-                        if (op.sx + static_cast<int32_t>(safe_w) > static_cast<int32_t>(src->width)) {
-                            safe_w = src->width - static_cast<uint32_t>(std::max(0, op.sx));
-                        }
-                        if (op.dx + static_cast<int32_t>(safe_w) > static_cast<int32_t>(tex->width)) {
-                            safe_w = tex->width - static_cast<uint32_t>(std::max(0, op.dx));
-                        }
-                        if (op.sx >= 0 && op.dx >= 0 && safe_w > 0) {
-                            std::vector<uint8_t> row_tmp(static_cast<size_t>(safe_w) * bpp);
-                            uint64_t saddr = src->guest_lock_buf + static_cast<uint64_t>(sy) * src->pitch + static_cast<uint64_t>(op.sx) * bpp;
-                            uint64_t daddr = tex->guest_lock_buf + static_cast<uint64_t>(dy) * tex->pitch + static_cast<uint64_t>(op.dx) * bpp;
-                            ctx.Memory().ReadBytes(saddr, row_tmp.data(), row_tmp.size());
-                            ctx.Memory().WriteBytes(daddr, row_tmp.data(), row_tmp.size());
-                        }
-                    }
-                }
+            if (tex->guest_lock_buf != 0) {
+                SyncGuestBufferFromRgbaCache(ctx.Memory(), tex->guest_lock_buf, tex->format, tex->pitch,
+                                             tex->width, tex->height, tex->rgba_cache);
             }
             return 0;
         }
 
         // ImageSurface / RenderTarget destination
         uint64_t dst_buf = dst->guest_lock_buf;
-        uint32_t dst_pitch = dst->pitch ? dst->pitch : dst->width * BytesPerPixelForD3d8Format(dst->format);
+        uint32_t dst_pitch = dst->pitch ? dst->pitch : dst->width * D3DDeviceState::BytesPerPixel(dst->format);
         dst->pitch = dst_pitch;
         if (!dst_buf) {
             dst_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(dst_pitch) * dst->height, true);
@@ -649,7 +655,7 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         uint64_t src_buf = src->parent_tex ? src->parent_tex->guest_lock_buf : src->guest_lock_buf;
         uint32_t src_pitch = src->parent_tex ? src->parent_tex->pitch : src->pitch;
         if (src_buf && src_pitch > 0 && src->format == dst->format) {
-            uint32_t bpp = BytesPerPixelForD3d8Format(dst->format);
+            uint32_t bpp = D3DDeviceState::BytesPerPixel(dst->format);
             for (const auto& op : ops) {
                 for (uint32_t row = 0; row < op.ch; ++row) {
                     int32_t sy = op.sy + static_cast<int32_t>(row);
@@ -670,6 +676,78 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
                                                 row_tmp.data(), row_tmp.size());
                     }
                 }
+            }
+        } else {
+            std::vector<uint8_t> dst_rgba;
+            if (!ReadSurfaceRgba(ctx.GetEmulator(), dst, dst_rgba)) {
+                dst_rgba.assign(static_cast<size_t>(dst->width) * dst->height * 4, 0);
+            }
+            for (const auto& op : ops) {
+                for (uint32_t row = 0; row < op.ch; ++row) {
+                    int32_t sy = op.sy + static_cast<int32_t>(row);
+                    int32_t dy = op.dy + static_cast<int32_t>(row);
+                    if (sy < 0 || dy < 0 ||
+                        static_cast<uint32_t>(sy) >= src->height ||
+                        static_cast<uint32_t>(dy) >= dst->height) {
+                        continue;
+                    }
+                    for (uint32_t col = 0; col < op.cw; ++col) {
+                        int32_t sx = op.sx + static_cast<int32_t>(col);
+                        int32_t dx = op.dx + static_cast<int32_t>(col);
+                        if (sx < 0 || dx < 0 ||
+                            static_cast<uint32_t>(sx) >= src->width ||
+                            static_cast<uint32_t>(dx) >= dst->width) {
+                            continue;
+                        }
+                        const size_t s_off = (static_cast<size_t>(sy) * src->width + static_cast<size_t>(sx)) * 4;
+                        const size_t d_off = (static_cast<size_t>(dy) * dst->width + static_cast<size_t>(dx)) * 4;
+                        dst_rgba[d_off + 0] = src_rgba[s_off + 0];
+                        dst_rgba[d_off + 1] = src_rgba[s_off + 1];
+                        dst_rgba[d_off + 2] = src_rgba[s_off + 2];
+                        dst_rgba[d_off + 3] = src_rgba[s_off + 3];
+                    }
+                }
+            }
+            SyncGuestBufferFromRgbaCache(ctx.Memory(), dst_buf, dst->format, dst_pitch,
+                                         dst->width, dst->height, dst_rgba);
+        }
+        return 0;
+    }};
+    m[29] = {"UpdateTexture", 3, [](HleContext& ctx) -> uint64_t {
+        auto src_tex = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(1));
+        auto dst_tex = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(2));
+        if (!src_tex || !dst_tex) return 0x80070057ULL;
+        std::vector<uint8_t> src_rgba;
+        if (src_tex->guest_lock_buf) {
+            size_t raw_sz = static_cast<size_t>(src_tex->pitch) * src_tex->height;
+            std::vector<uint8_t> raw(raw_sz);
+            ctx.Memory().ReadBytes(src_tex->guest_lock_buf, raw.data(), raw_sz);
+            D3DDeviceState::ConvertTextureToRgba8888(src_tex->format, raw.data(), src_tex->pitch,
+                                                     src_tex->width, src_tex->height, src_rgba);
+        } else if (!src_tex->rgba_cache.empty()) {
+            src_rgba = src_tex->rgba_cache;
+        } else {
+            return 0;
+        }
+        size_t dst_sz = static_cast<size_t>(dst_tex->width) * dst_tex->height * 4;
+        if (dst_tex->rgba_cache.size() != dst_sz) {
+            dst_tex->rgba_cache.assign(dst_sz, 0);
+        }
+        uint32_t copy_w = std::min(src_tex->width, dst_tex->width);
+        uint32_t copy_h = std::min(src_tex->height, dst_tex->height);
+        for (uint32_t y = 0; y < copy_h; ++y) {
+            std::memcpy(dst_tex->rgba_cache.data() + static_cast<size_t>(y) * dst_tex->width * 4,
+                        src_rgba.data() + static_cast<size_t>(y) * src_tex->width * 4,
+                        static_cast<size_t>(copy_w) * 4);
+        }
+        if (dst_tex->guest_lock_buf) {
+            SyncGuestBufferFromRgbaCache(ctx.Memory(), dst_tex->guest_lock_buf, dst_tex->format,
+                                         dst_tex->pitch, dst_tex->width, dst_tex->height, dst_tex->rgba_cache);
+        }
+        if (dst_tex->backend_handle) {
+            if (auto* rb = ctx.GetEmulator().RenderBackend()) {
+                rb->UpdateTexture(dst_tex->backend_handle, dst_tex->rgba_cache.data(),
+                                  dst_tex->width, dst_tex->height);
             }
         }
         return 0;
@@ -703,6 +781,15 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         if (dev && ctx.Arg(2)) {
             auto mat = dev->GetTransform(static_cast<uint32_t>(ctx.Arg(1)));
             ctx.Memory().WriteBytes(ctx.Arg(2), mat.data(), sizeof(mat));
+        }
+        return 0;
+    }};
+    m[39] = {"MultiplyTransform", 3, [](HleContext& ctx) -> uint64_t {
+        auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0));
+        if (dev && ctx.Arg(2)) {
+            std::array<float, 16> mat{};
+            ctx.Memory().ReadBytes(ctx.Arg(2), mat.data(), sizeof(mat));
+            dev->MultiplyTransform(static_cast<uint32_t>(ctx.Arg(1)), mat);
         }
         return 0;
     }};
@@ -749,7 +836,23 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         }
         return 0;
     }};
-    m[63] = {"SetTextureStageState", 4, [](HleContext&) -> uint64_t { return 0; }};
+    m[62] = {"GetTextureStageState", 4, [](HleContext& ctx) -> uint64_t {
+        auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0));
+        if (dev && ctx.Arg(3)) {
+            ctx.Memory().WriteU32(ctx.Arg(3),
+                                  dev->GetTextureStageState(static_cast<uint32_t>(ctx.Arg(1)),
+                                                            static_cast<uint32_t>(ctx.Arg(2))));
+        }
+        return 0;
+    }};
+    m[63] = {"SetTextureStageState", 4, [](HleContext& ctx) -> uint64_t {
+        if (auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0))) {
+            dev->SetTextureStageState(static_cast<uint32_t>(ctx.Arg(1)),
+                                      static_cast<uint32_t>(ctx.Arg(2)),
+                                      static_cast<uint32_t>(ctx.Arg(3)));
+        }
+        return 0;
+    }};
     m[64] = {"ValidateDevice", 2, [](HleContext& ctx) -> uint64_t {
         if (ctx.Arg(1)) ctx.Memory().WriteU32(ctx.Arg(1), 1);
         return 0;
@@ -867,7 +970,10 @@ uint64_t CreateDirect3D8Com(Emulator& emu) {
             return 0;
         }},
         {"CheckDeviceType", 6, [](HleContext&) -> uint64_t { return 0; }},
-        {"CheckDeviceFormat", 7, [](HleContext&) -> uint64_t { return 0; }},
+        {"CheckDeviceFormat", 7, [](HleContext& ctx) -> uint64_t {
+            uint32_t check_fmt = static_cast<uint32_t>(ctx.Arg(6));
+            return D3DDeviceState::IsSupportedFormat(check_fmt) ? 0ULL : 0x8876086AULL;  // D3DERR_NOTAVAILABLE
+        }},
         {"CheckDeviceMultiSampleType", 6, [](HleContext&) -> uint64_t { return 0; }},
         {"CheckDepthStencilMatch", 6, [](HleContext&) -> uint64_t { return 0; }},
         {"GetDeviceCaps", 4, [](HleContext& ctx) -> uint64_t {
@@ -891,6 +997,11 @@ uint64_t CreateDirect3D8Com(Emulator& emu) {
                 uint32_t ph = ctx.Memory().ReadU32(ppp + 4);
                 if (pw > 0 && pw <= 8192) w = pw;
                 if (ph > 0 && ph <= 8192) h = ph;
+            }
+            if ((behavior & 0x00000002U) == 0) {  // !D3DCREATE_FPU_PRESERVE
+                ctx.Cpu().SetFpuControlWord(0x027F);
+                ctx.Cpu().SetMxcsr(0x1F80);
+                ctx.Cpu().SetFpuStatusWord(static_cast<uint16_t>(ctx.Cpu().GetFpuStatusWord() & ~0x00FFU));
             }
             uint64_t dev = CreateDevice8Com(ctx.GetEmulator(), d3d8_obj, adapter, dev_type, focus_hwnd, behavior, w, h);
             ctx.Memory().WritePointer(ppdev, dev);

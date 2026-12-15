@@ -8,6 +8,7 @@
 
 #include "aetherwin/emulator.hpp"
 #include "aetherwin/headless_backends.hpp"
+#include "aetherwin/hle/d3d_common.hpp"
 #include "aetherwin/input_keys.hpp"
 
 #ifdef _WIN32
@@ -529,6 +530,206 @@ void RunSuiteD3d8Render() {
     Check(trace_count >= 3, "d3d8_render emitted [D3D][TRACE] diagnostics (" + std::to_string(trace_count) + ")");
 }
 
+void RunSuiteFpuD3d8() {
+    std::cout << "=== Running Suite FPU & D3D8 Formats/XYZRHW ===\n";
+
+    // 1. Direct CpuEngine initial FPU/MXCSR state check (32-bit x86)
+    {
+        aetherwin::MemoryManager mem;
+        aetherwin::CpuEngine cpu;
+        Check(cpu.Initialize(aetherwin::Arch::X86_32, mem, nullptr), "fpu_d3d8 CpuEngine Initialize X86_32");
+        uint16_t fcw = cpu.GetFpuControlWord();
+        uint16_t fsw = cpu.GetFpuStatusWord();
+        uint32_t mxcsr = cpu.GetMxcsr();
+        Check(fcw == 0x027FU && (fcw & 0x3FU) == 0x3FU,
+              "fpu_d3d8 initial FPCW == 0x027F (all 6 exceptions masked)");
+        Check(fsw == 0x0000U, "fpu_d3d8 initial FPSW == 0x0000");
+        Check(mxcsr == 0x1F80U, "fpu_d3d8 initial MXCSR == 0x1F80");
+    }
+
+    // 2. Direct D3DFORMAT BytesPerPixel & RGBA8888 round-trip conversion checks
+    {
+        using aetherwin::hle::D3DDeviceState;
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtA4R4G4B4) == 2, "fpu_d3d8 A4R4G4B4 bpp == 2");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtA1R5G5B5) == 2, "fpu_d3d8 A1R5G5B5 bpp == 2");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtX1R5G5B5) == 2, "fpu_d3d8 X1R5G5B5 bpp == 2");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtR5G6B5) == 2, "fpu_d3d8 R5G6B5 bpp == 2");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtA8R8G8B8) == 4, "fpu_d3d8 A8R8G8B8 bpp == 4");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtX8R8G8B8) == 4, "fpu_d3d8 X8R8G8B8 bpp == 4");
+        Check(D3DDeviceState::BytesPerPixel(aetherwin::hle::kD3dFmtA8) == 1, "fpu_d3d8 A8 bpp == 1");
+        Check(!D3DDeviceState::IsSupportedFormat(0x31545844U /* DXT1 */), "fpu_d3d8 DXT1 unsupported");
+        Check(D3DDeviceState::IsSupportedFormat(aetherwin::hle::kD3dFmtA4R4G4B4), "fpu_d3d8 A4R4G4B4 supported");
+
+        // A4R4G4B4: 0xA84C -> A=10(170), R=8(136), G=4(68), B=12(204)
+        const uint8_t a4_src[2] = {0x4C, 0xA8};
+        std::vector<uint8_t> rgba;
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtA4R4G4B4, a4_src, 2, 1, 1, rgba);
+        Check(rgba.size() == 4 && rgba[0] == 136 && rgba[1] == 68 && rgba[2] == 204 && rgba[3] == 170,
+              "fpu_d3d8 A4R4G4B4 0xA84C -> RGBA(136,68,204,170)");
+        uint8_t a4_rt[2] = {};
+        D3DDeviceState::ConvertRgba8888ToTextureFormat(aetherwin::hle::kD3dFmtA4R4G4B4, rgba.data(), 1, 1, a4_rt, 2);
+        Check(a4_rt[0] == 0x4C && a4_rt[1] == 0xA8, "fpu_d3d8 A4R4G4B4 round-trip exact");
+
+        // A1R5G5B5: 0x83E0 -> A=1(255), R=0, G=31(255), B=0
+        const uint8_t a1_src[2] = {0xE0, 0x83};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtA1R5G5B5, a1_src, 2, 1, 1, rgba);
+        Check(rgba[0] == 0 && rgba[1] == 255 && rgba[2] == 0 && rgba[3] == 255,
+              "fpu_d3d8 A1R5G5B5 0x83E0 -> RGBA(0,255,0,255)");
+
+        // R5G6B5: 0xF800 -> R=255, G=0, B=0, A=255
+        const uint8_t r565_src[2] = {0x00, 0xF8};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtR5G6B5, r565_src, 2, 1, 1, rgba);
+        Check(rgba[0] == 255 && rgba[1] == 0 && rgba[2] == 0 && rgba[3] == 255,
+              "fpu_d3d8 R5G6B5 0xF800 -> RGBA(255,0,0,255)");
+
+        // X8R8G8B8: [B=10, G=20, R=30, X=0] -> RGBA(30,20,10,255)
+        const uint8_t x8_src[4] = {10, 20, 30, 0};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtX8R8G8B8, x8_src, 4, 1, 1, rgba);
+        Check(rgba[0] == 30 && rgba[1] == 20 && rgba[2] == 10 && rgba[3] == 255,
+              "fpu_d3d8 X8R8G8B8 -> RGBA(30,20,10,255)");
+
+        // X4R4G4B4: 0x0F48 -> R=255, G=68, B=136, A=255
+        const uint8_t x4_src[2] = {0x48, 0x0F};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtX4R4G4B4, x4_src, 2, 1, 1, rgba);
+        Check(rgba[0] == 255 && rgba[1] == 68 && rgba[2] == 136 && rgba[3] == 255,
+              "fpu_d3d8 X4R4G4B4 -> RGBA(255,68,136,255)");
+
+        // A8 & L8 & A8L8
+        const uint8_t a8_src[1] = {0x7F};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtA8, a8_src, 1, 1, 1, rgba);
+        Check(rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 255 && rgba[3] == 0x7F,
+              "fpu_d3d8 A8 -> RGBA(255,255,255,127)");
+        const uint8_t a8l8_src[2] = {0x40, 0xC0};
+        D3DDeviceState::ConvertTextureToRgba8888(aetherwin::hle::kD3dFmtA8L8, a8l8_src, 2, 1, 1, rgba);
+        Check(rgba[0] == 0x40 && rgba[1] == 0x40 && rgba[2] == 0x40 && rgba[3] == 0xC0,
+              "fpu_d3d8 A8L8 -> RGBA(64,64,64,192)");
+    }
+
+    // 3. Direct XYZRHW -> Metal NDC coordinate & FVF stride checks
+    {
+        using aetherwin::hle::D3DDeviceState;
+        float nx = 0.0f, ny = 0.0f;
+        D3DDeviceState::ScreenToMetalNdc(0.0f, 0.0f, 640, 480, nx, ny);
+        Check(std::fabs(nx - (-1.0f)) < 1e-5f && std::fabs(ny - 1.0f) < 1e-5f,
+              "fpu_d3d8 XYZRHW (0,0) -> NDC (-1, 1)");
+        D3DDeviceState::ScreenToMetalNdc(320.0f, 240.0f, 640, 480, nx, ny);
+        Check(std::fabs(nx) < 1e-5f && std::fabs(ny) < 1e-5f,
+              "fpu_d3d8 XYZRHW (320,240) -> NDC (0, 0)");
+        D3DDeviceState::ScreenToMetalNdc(640.0f, 480.0f, 640, 480, nx, ny);
+        Check(std::fabs(nx - 1.0f) < 1e-5f && std::fabs(ny - (-1.0f)) < 1e-5f,
+              "fpu_d3d8 XYZRHW (640,480) -> NDC (1, -1)");
+        D3DDeviceState::ScreenToMetalNdc(160.0f, 360.0f, 640, 480, nx, ny);
+        Check(std::fabs(nx - (-0.5f)) < 1e-5f && std::fabs(ny - (-0.5f)) < 1e-5f,
+              "fpu_d3d8 XYZRHW (160,360) -> NDC (-0.5, -0.5)");
+
+        Check(D3DDeviceState::ComputeFvfStride(aetherwin::hle::kD3dFvfXyzRhw | aetherwin::hle::kD3dFvfDiffuse | 0x100U) == 28,
+              "fpu_d3d8 FVF XYZRHW|DIFFUSE|TEX1 stride == 28");
+        Check(D3DDeviceState::ComputeFvfStride(aetherwin::hle::kD3dFvfXyzRhw | 0x100U) == 24,
+              "fpu_d3d8 FVF XYZRHW|TEX1 stride == 24");
+        Check(D3DDeviceState::ComputeFvfStride(aetherwin::hle::kD3dFvfXyz | aetherwin::hle::kD3dFvfDiffuse | 0x100U) == 24,
+              "fpu_d3d8 FVF XYZ|DIFFUSE|TEX1 stride == 24");
+    }
+
+    // 4. Guest 32-bit /MT fixture execution
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "fpu_d3d8_fix_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_fpu_d3d8";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [fpu_d3d8] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "fpu_d3d8 LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "fpu_d3d8 RunToExit");
+    Check(emu.ExitCode() == 0, "fpu_d3d8 ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("FPU_D3D8_FIX_OK") != std::string::npos,
+          "fpu_d3d8 guest console output FPU_D3D8_FIX_OK (" + console_out + ")");
+
+    size_t fp_inexact_count = 0;
+    size_t exc_1234_warn_count = 0;
+    bool has_caller_fcw = false;
+    bool has_summary_5 = false;
+    for (const auto& l : logs) {
+        if (l.find("0xC000008F") != std::string::npos) ++fp_inexact_count;
+        if (l.find("[RaiseException] code=0x12345678") != std::string::npos) {
+            ++exc_1234_warn_count;
+            if (l.find("caller=0x") != std::string::npos && l.find("fcw=0x") != std::string::npos) {
+                has_caller_fcw = true;
+            }
+        }
+        if (l.find("[DIAG][SUMMARY] RAISE_EXC:0x12345678 total=5") != std::string::npos) {
+            has_summary_5 = true;
+        }
+    }
+    Check(fp_inexact_count == 0, "fpu_d3d8 ZERO RaiseException(0xC000008F) occurrences");
+    Check(exc_1234_warn_count == 1 && has_caller_fcw && has_summary_5,
+          "fpu_d3d8 RaiseException throttled with caller/fcw + summary total=5");
+
+    const auto& cmds = render.DrawCommands();
+    Check(cmds.size() == 2, "fpu_d3d8 2 draw commands recorded (got " + std::to_string(cmds.size()) + ")");
+    if (cmds.size() >= 2) {
+        const auto& c0 = cmds[0];
+        Check(c0.is_2d_rhw && c0.vertices.size() == 4 && c0.indices.size() == 6,
+              "fpu_d3d8 cmd[0] XYZRHW TRIANGLESTRIP expanded to 6 indices");
+        if (!c0.vertices.empty()) {
+            Check(std::fabs(c0.vertices[0].pos[0] - 100.0f) < 1e-4f &&
+                      std::fabs(c0.vertices[0].pos[1] - 120.0f) < 1e-4f &&
+                      std::fabs(c0.vertices[0].uv[0] - 0.25f) < 1e-4f &&
+                      std::fabs(c0.vertices[0].uv[1] - 0.50f) < 1e-4f,
+                  "fpu_d3d8 cmd[0] vertex 0 position & UV exact");
+            Check(std::fabs(c0.vertices[0].color[0] - (64.0f / 255.0f)) < 1e-3f &&
+                      std::fabs(c0.vertices[0].color[1] - (128.0f / 255.0f)) < 1e-3f &&
+                      std::fabs(c0.vertices[0].color[2] - (192.0f / 255.0f)) < 1e-3f &&
+                      std::fabs(c0.vertices[0].color[3] - 1.0f) < 1e-3f,
+                  "fpu_d3d8 cmd[0] vertex 0 diffuse ARGB(FF,40,80,C0) -> RGBA exact");
+        }
+        Check(c0.fog_enable && std::fabs(c0.fog_start - 500.0f) < 1e-3f && std::fabs(c0.fog_end - 2000.0f) < 1e-3f,
+              "fpu_d3d8 cmd[0] fog_start=500 & fog_end=2000 propagated");
+        Check(c0.alpha_test_enable && c0.alpha_func == 6 && c0.texture_factor == 0x80C0E0FFU &&
+                  c0.color_arg2 == 3 && c0.address_u == 1 && c0.address_v == 3,
+              "fpu_d3d8 cmd[0] alpha_func=6, texture_factor, TSS COLORARG2=TFACTOR, ADDRESSU/V propagated");
+
+        auto t0 = render.Textures().find(c0.texture);
+        Check(t0 != render.Textures().end() && t0->second.width == 512 && t0->second.height == 256 &&
+                  t0->second.rgba.size() >= 16,
+              "fpu_d3d8 512x256 A4R4G4B4 texture uploaded");
+        if (t0 != render.Textures().end() && t0->second.rgba.size() >= 16) {
+            const auto& px = t0->second.rgba;
+            // 0xF0F0, 0x8F0F, 0xFFFF, 0x408C
+            Check(px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255 &&
+                      px[4] == 255 && px[5] == 0 && px[6] == 255 && px[7] == 136 &&
+                      px[8] == 255 && px[9] == 255 && px[10] == 255 && px[11] == 255 &&
+                      px[12] == 0 && px[13] == 136 && px[14] == 204 && px[15] == 68,
+                  "fpu_d3d8 512x256 A4R4G4B4 pixel values exact (v*17)");
+        }
+
+        auto t1 = render.Textures().find(cmds[1].texture);
+        Check(t1 != render.Textures().end() && t1->second.rgba.size() >= 4 &&
+                  t1->second.rgba[0] == 170 && t1->second.rgba[1] == 85 &&
+                  t1->second.rgba[2] == 0 && t1->second.rgba[3] == 136,
+              "fpu_d3d8 CopyRects->LockRect alpha patch preserved RGB=(170,85,0) & updated A=136");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -559,6 +760,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "d3d8_render" || suite == "all") {
         RunSuiteD3d8Render();
+    }
+    if (suite == "fpu_d3d8" || suite == "all") {
+        RunSuiteFpuD3d8();
     }
 
     return g_failed ? 1 : 0;

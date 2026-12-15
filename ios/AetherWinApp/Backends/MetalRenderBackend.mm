@@ -30,7 +30,44 @@ struct alignas(16) FrameUniforms {
     float fogColor[4];
     float fogParams[4];
     float extraParams[4];
+    float textureFactor[4];
+    uint32_t tssColor[4];
+    uint32_t tssAlpha[4];
 };
+
+MTLSamplerAddressMode ToMtlAddressMode(uint32_t d3d_addr) {
+    switch (d3d_addr) {
+        case 2: return MTLSamplerAddressModeMirrorRepeat;
+        case 3: return MTLSamplerAddressModeClampToEdge;
+        default: return MTLSamplerAddressModeRepeat;  // D3DTADDRESS_WRAP = 1
+    }
+}
+
+MTLBlendFactor ToMtlBlendFactor(uint32_t d3d_blend, MTLBlendFactor fallback) {
+    switch (d3d_blend) {
+        case 1: return MTLBlendFactorZero;
+        case 2: return MTLBlendFactorOne;
+        case 3: return MTLBlendFactorSourceColor;
+        case 4: return MTLBlendFactorOneMinusSourceColor;
+        case 5: return MTLBlendFactorSourceAlpha;
+        case 6: return MTLBlendFactorOneMinusSourceAlpha;
+        case 7: return MTLBlendFactorDestinationAlpha;
+        case 8: return MTLBlendFactorOneMinusDestinationAlpha;
+        case 9: return MTLBlendFactorDestinationColor;
+        case 10: return MTLBlendFactorOneMinusDestinationColor;
+        default: return fallback;
+    }
+}
+
+MTLBlendOperation ToMtlBlendOp(uint32_t d3d_op) {
+    switch (d3d_op) {
+        case 2: return MTLBlendOperationSubtract;
+        case 3: return MTLBlendOperationReverseSubtract;
+        case 4: return MTLBlendOperationMin;
+        case 5: return MTLBlendOperationMax;
+        default: return MTLBlendOperationAdd;
+    }
+}
 
 MTLPrimitiveType ToMtlPrimitive(D3DPrimitiveKind kind) {
     switch (kind) {
@@ -49,12 +86,6 @@ MetalRenderBackend::MetalRenderBackend() {
     if (device_) {
         command_queue_ = [device_ newCommandQueue];
         shader_lib_ = [device_ newDefaultLibrary];
-        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-        sd.minFilter = MTLSamplerMinMagFilterLinear;
-        sd.magFilter = MTLSamplerMinMagFilterLinear;
-        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
-        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
-        sampler_ = [device_ newSamplerStateWithDescriptor:sd];
     }
 }
 
@@ -62,6 +93,7 @@ MetalRenderBackend::~MetalRenderBackend() {
     std::lock_guard<std::mutex> lock(mu_);
     textures_.clear();
     pso_cache_.clear();
+    sampler_cache_.clear();
     gdi_fb_texture_ = nil;
     delegate_ = nil;
 }
@@ -155,11 +187,30 @@ void MetalRenderBackend::EndFrameAndPresent() {
     has_gdi_fb_ = false;
 }
 
+id<MTLSamplerState> MetalRenderBackend::GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v) {
+    uint32_t key = (addr_u & 0xFFU) | ((addr_v & 0xFFU) << 8);
+    auto it = sampler_cache_.find(key);
+    if (it != sampler_cache_.end()) return it->second;
+    if (!device_) return nil;
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    sd.sAddressMode = ToMtlAddressMode(addr_u);
+    sd.tAddressMode = ToMtlAddressMode(addr_v);
+    id<MTLSamplerState> s = [device_ newSamplerStateWithDescriptor:sd];
+    if (s) sampler_cache_[key] = s;
+    return s;
+}
+
 id<MTLRenderPipelineState> MetalRenderBackend::GetOrCreatePipeline(
-    bool is_2d_rhw, bool textured, BlendMode blend, MTLPixelFormat color_fmt) {
-    uint32_t key = (is_2d_rhw ? 1U : 0U) | ((textured ? 1U : 0U) << 1) |
-                   ((static_cast<uint32_t>(blend) & 3U) << 2) |
-                   ((static_cast<uint32_t>(color_fmt) & 0xFFFFU) << 8);
+    bool is_2d_rhw, bool textured, bool alpha_blend, uint32_t src_blend, uint32_t dst_blend,
+    uint32_t blend_op, MTLPixelFormat color_fmt) {
+    uint64_t key = (is_2d_rhw ? 1ULL : 0ULL) | ((textured ? 1ULL : 0ULL) << 1) |
+                   ((alpha_blend ? 1ULL : 0ULL) << 2) |
+                   ((static_cast<uint64_t>(src_blend) & 0xFU) << 3) |
+                   ((static_cast<uint64_t>(dst_blend) & 0xFU) << 7) |
+                   ((static_cast<uint64_t>(blend_op) & 0x7U) << 11) |
+                   ((static_cast<uint64_t>(color_fmt) & 0xFFFFULL) << 16);
     auto it = pso_cache_.find(key);
     if (it != pso_cache_.end()) return it->second;
     if (!device_ || !shader_lib_) return nil;
@@ -190,28 +241,17 @@ id<MTLRenderPipelineState> MetalRenderBackend::GetOrCreatePipeline(
     pd.colorAttachments[0].pixelFormat = color_fmt;
 
     MTLRenderPipelineColorAttachmentDescriptor *att = pd.colorAttachments[0];
-    if (blend == BlendMode::Opaque) {
+    if (!alpha_blend) {
         att.blendingEnabled = NO;
     } else {
         att.blendingEnabled = YES;
-        att.rgbBlendOperation = MTLBlendOperationAdd;
-        att.alphaBlendOperation = MTLBlendOperationAdd;
-        if (blend == BlendMode::AlphaBlend) {
-            att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-            att.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-            att.sourceAlphaBlendFactor = MTLBlendFactorOne;
-            att.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        } else if (blend == BlendMode::Additive) {
-            att.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
-            att.destinationRGBBlendFactor = MTLBlendFactorOne;
-            att.sourceAlphaBlendFactor = MTLBlendFactorSourceAlpha;
-            att.destinationAlphaBlendFactor = MTLBlendFactorOne;
-        } else {
-            att.sourceRGBBlendFactor = MTLBlendFactorDestinationColor;
-            att.destinationRGBBlendFactor = MTLBlendFactorZero;
-            att.sourceAlphaBlendFactor = MTLBlendFactorDestinationAlpha;
-            att.destinationAlphaBlendFactor = MTLBlendFactorZero;
-        }
+        MTLBlendOperation op = ToMtlBlendOp(blend_op);
+        att.rgbBlendOperation = op;
+        att.alphaBlendOperation = op;
+        att.sourceRGBBlendFactor = ToMtlBlendFactor(src_blend, MTLBlendFactorSourceAlpha);
+        att.destinationRGBBlendFactor = ToMtlBlendFactor(dst_blend, MTLBlendFactorOneMinusSourceAlpha);
+        att.sourceAlphaBlendFactor = ToMtlBlendFactor(src_blend, MTLBlendFactorOne);
+        att.destinationAlphaBlendFactor = ToMtlBlendFactor(dst_blend, MTLBlendFactorOneMinusSourceAlpha);
     }
 
     NSError *err = nil;
@@ -254,9 +294,18 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     id<MTLCommandBuffer> cb_mtl = [command_queue_ commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb_mtl renderCommandEncoderWithDescriptor:rpd];
 
+    const NSUInteger draw_w_px = std::max<NSUInteger>(1, drawable.texture.width);
+    const NSUInteger draw_h_px = std::max<NSUInteger>(1, drawable.texture.height);
+    const double drawableW = static_cast<double>(draw_w_px);
+    const double drawableH = static_cast<double>(draw_h_px);
+    const MTLScissorRect full_scissor = {0, 0, draw_w_px, draw_h_px};
+
     if (use_gdi) {
-        id<MTLRenderPipelineState> pso = GetOrCreatePipeline(true, true, BlendMode::Opaque, view.colorPixelFormat);
+        id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
+            true, true, false, 2, 1, 1, view.colorPixelFormat);
         if (pso) {
+            [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
+            [enc setScissorRect:full_scissor];
             [enc setRenderPipelineState:pso];
             MetalVertex quad[4] = {
                 {{0, 0, 0, 1}, {1, 1, 1, 1}, {0, 0}},
@@ -267,11 +316,15 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             FrameUniforms u{};
             u.viewport[2] = (float)vw;
             u.viewport[3] = (float)vh;
+            u.extraParams[2] = 1.0f;
+            u.textureFactor[0] = u.textureFactor[1] = u.textureFactor[2] = u.textureFactor[3] = 1.0f;
+            u.tssColor[0] = 4; u.tssColor[1] = 2; u.tssColor[2] = 0;
+            u.tssAlpha[0] = 2; u.tssAlpha[1] = 2; u.tssAlpha[2] = 0;
             [enc setVertexBytes:quad length:sizeof(quad) atIndex:0];
             [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             [enc setFragmentTexture:gdi_tex atIndex:0];
-            [enc setFragmentSamplerState:sampler_ atIndex:0];
+            [enc setFragmentSamplerState:GetOrCreateSampler(3, 3) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
     } else {
@@ -284,22 +337,45 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             }
             bool textured = (bound_tex != nil);
             id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
-                cmd.is_2d_rhw, textured, cmd.blend_mode, view.colorPixelFormat);
+                cmd.is_2d_rhw, textured, cmd.alpha_blend_enable,
+                cmd.src_blend, cmd.dst_blend, cmd.blend_op, view.colorPixelFormat);
             if (!pso) continue;
 
             [enc setRenderPipelineState:pso];
 
+            const uint32_t bbw = std::max<uint32_t>(1, cmd.backbuffer_width ? cmd.backbuffer_width : vw);
+            const uint32_t bbh = std::max<uint32_t>(1, cmd.backbuffer_height ? cmd.backbuffer_height : vh);
+
             FrameUniforms u{};
             std::memcpy(u.mvp, cmd.mvp.data(), sizeof(u.mvp));
-            u.viewport[0] = static_cast<float>(cmd.viewport_x);
-            u.viewport[1] = static_cast<float>(cmd.viewport_y);
             if (cmd.is_2d_rhw) {
-                u.viewport[2] = static_cast<float>(std::max<uint32_t>(1, vw));
-                u.viewport[3] = static_cast<float>(std::max<uint32_t>(1, vh));
+                [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
+                double sx_d = (static_cast<double>(cmd.viewport_x) / bbw) * drawableW;
+                double sy_d = (static_cast<double>(cmd.viewport_y) / bbh) * drawableH;
+                double sw_d = (static_cast<double>(std::max<uint32_t>(1, cmd.viewport_width)) / bbw) * drawableW;
+                double sh_d = (static_cast<double>(std::max<uint32_t>(1, cmd.viewport_height)) / bbh) * drawableH;
+                NSUInteger sx = static_cast<NSUInteger>(std::clamp(sx_d, 0.0, static_cast<double>(draw_w_px - 1)));
+                NSUInteger sy = static_cast<NSUInteger>(std::clamp(sy_d, 0.0, static_cast<double>(draw_h_px - 1)));
+                NSUInteger sw = static_cast<NSUInteger>(std::max(1.0, std::min(sw_d, drawableW - sx)));
+                NSUInteger sh = static_cast<NSUInteger>(std::max(1.0, std::min(sh_d, drawableH - sy)));
+                [enc setScissorRect:(MTLScissorRect){sx, sy, sw, sh}];
+                u.viewport[0] = 0.0f;
+                u.viewport[1] = 0.0f;
+                u.viewport[2] = static_cast<float>(bbw);
+                u.viewport[3] = static_cast<float>(bbh);
             } else {
-                u.viewport[2] = static_cast<float>(cmd.viewport_width);
-                u.viewport[3] = static_cast<float>(cmd.viewport_height);
+                double vx = (static_cast<double>(cmd.viewport_x) / bbw) * drawableW;
+                double vy = (static_cast<double>(cmd.viewport_y) / bbh) * drawableH;
+                double vwd = std::max(1.0, (static_cast<double>(std::max<uint32_t>(1, cmd.viewport_width)) / bbw) * drawableW);
+                double vhd = std::max(1.0, (static_cast<double>(std::max<uint32_t>(1, cmd.viewport_height)) / bbh) * drawableH);
+                [enc setViewport:(MTLViewport){vx, vy, vwd, vhd, 0.0, 1.0}];
+                [enc setScissorRect:full_scissor];
+                u.viewport[0] = static_cast<float>(cmd.viewport_x);
+                u.viewport[1] = static_cast<float>(cmd.viewport_y);
+                u.viewport[2] = static_cast<float>(std::max<uint32_t>(1, cmd.viewport_width));
+                u.viewport[3] = static_cast<float>(std::max<uint32_t>(1, cmd.viewport_height));
             }
+
             u.fogColor[0] = ((cmd.fog_color >> 16) & 0xFFU) / 255.0f;
             u.fogColor[1] = ((cmd.fog_color >> 8) & 0xFFU) / 255.0f;
             u.fogColor[2] = (cmd.fog_color & 0xFFU) / 255.0f;
@@ -309,6 +385,23 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.fogParams[2] = cmd.fog_end;
             u.fogParams[3] = cmd.alpha_test_enable ? 1.0f : 0.0f;
             u.extraParams[0] = cmd.alpha_ref;
+            u.extraParams[1] = static_cast<float>(cmd.alpha_func);
+            u.extraParams[2] = textured ? 1.0f : 0.0f;
+            u.extraParams[3] = 0.0f;
+
+            u.textureFactor[0] = ((cmd.texture_factor >> 16) & 0xFFU) / 255.0f;
+            u.textureFactor[1] = ((cmd.texture_factor >> 8) & 0xFFU) / 255.0f;
+            u.textureFactor[2] = (cmd.texture_factor & 0xFFU) / 255.0f;
+            u.textureFactor[3] = ((cmd.texture_factor >> 24) & 0xFFU) / 255.0f;
+
+            u.tssColor[0] = cmd.color_op;
+            u.tssColor[1] = cmd.color_arg1;
+            u.tssColor[2] = cmd.color_arg2;
+            u.tssColor[3] = 0;
+            u.tssAlpha[0] = cmd.alpha_op;
+            u.tssAlpha[1] = cmd.alpha_arg1;
+            u.tssAlpha[2] = cmd.alpha_arg2;
+            u.tssAlpha[3] = 0;
 
             const size_t vtx_bytes = cmd.vertices.size() * sizeof(MetalVertex);
             if (vtx_bytes <= 4096) {
@@ -323,7 +416,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
             if (textured) {
                 [enc setFragmentTexture:bound_tex atIndex:0];
-                [enc setFragmentSamplerState:sampler_ atIndex:0];
+                [enc setFragmentSamplerState:GetOrCreateSampler(cmd.address_u, cmd.address_v) atIndex:0];
             }
 
             if (!cmd.indices.empty()) {

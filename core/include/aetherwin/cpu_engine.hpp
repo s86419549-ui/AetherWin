@@ -64,6 +64,14 @@ public:
     void SetXmmF32(int index, float val);
     void SetSt0F64(double val);
 
+    void ResetFpuState(uint16_t fcw = 0x027F);
+    uint16_t GetFpuControlWord() const;
+    void SetFpuControlWord(uint16_t fcw);
+    uint16_t GetFpuStatusWord() const;
+    void SetFpuStatusWord(uint16_t fsw);
+    uint32_t GetMxcsr() const;
+    void SetMxcsr(uint32_t mxcsr);
+
     CpuContextSnapshot SaveContext() const;
     bool RestoreContext(const CpuContextSnapshot& snapshot);
 
