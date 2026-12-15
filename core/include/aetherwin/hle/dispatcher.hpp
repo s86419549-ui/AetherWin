@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -108,7 +109,7 @@ private:
 
     std::unordered_map<std::string, RegisteredApi> registry_;
     std::unordered_map<std::string, uint64_t> allocated_stubs_;
-    std::vector<StubEntry> stubs_;
+    std::deque<StubEntry> stubs_;
     std::unordered_set<std::string> warned_unimplemented_;
 };
 

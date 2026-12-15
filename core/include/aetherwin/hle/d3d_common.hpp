@@ -100,6 +100,7 @@ struct D3DTextureImpl {
     uint64_t com_handle = 0;
     TextureHandle backend_handle = 0;
     bool locked = false;
+    bool last_lock_readonly = false;
     uint32_t lock_rect_count = 0;
     uint32_t unlock_rect_count = 0;
     uint32_t copy_write_count = 0;
@@ -301,8 +302,15 @@ private:
     uint32_t frame_3d_draw_calls_ = 0;
     uint32_t frame_internal_bb_draws_ = 0;
 
-    std::unordered_map<uint32_t, uint32_t> render_states_;
-    std::array<std::unordered_map<uint32_t, uint32_t>, 8> tss_states_{};
+    std::vector<MetalVertex> scratch_verts_;
+    std::vector<uint16_t> scratch_indices_;
+    mutable std::vector<uint8_t> scratch_vb_bytes_;
+    mutable std::vector<uint8_t> scratch_ib_bytes_;
+
+    std::array<uint32_t, 256> render_states_{};
+    std::unordered_map<uint32_t, uint32_t> extra_render_states_;
+    std::array<std::array<uint32_t, 36>, 8> tss_states_{};
+    std::array<std::unordered_map<uint32_t, uint32_t>, 8> extra_tss_states_{};
     std::array<uint32_t, 8> sampler_addr_u_{};
     std::array<uint32_t, 8> sampler_addr_v_{};
     std::array<std::shared_ptr<D3DTextureImpl>, 8> bound_textures_{};

@@ -64,7 +64,9 @@ bool CpuEngine::Initialize(Arch arch, MemoryManager& memory, LogCallback logger)
     faulted_ = false;
     stop_requested_ = false;
     pending_stub_id_.reset();
-    recent_hle_calls_.clear();
+    recent_hle_head_ = 0;
+    recent_hle_count_ = 0;
+    hle_call_count_ = 0;
 
     uc_mode mode = (arch == Arch::X86_64) ? UC_MODE_64 : UC_MODE_32;
     uc_err err = uc_open(UC_ARCH_X86, mode, &uc_);
@@ -482,11 +484,34 @@ bool CpuEngine::RestoreContext(const CpuContextSnapshot& snapshot) {
     return uc_context_restore(uc_, snapshot.ctx) == UC_ERR_OK;
 }
 
-void CpuEngine::RecordHleCall(const std::string& entry) {
-    if (recent_hle_calls_.size() >= 64) {
-        recent_hle_calls_.pop_front();
+void CpuEngine::RecordHleCallFast(const char* dll, const char* name, uint64_t ret_addr, bool unimplemented) noexcept {
+    HleCallRecord& rec = recent_hle_calls_[recent_hle_head_];
+    rec.dll = dll;
+    rec.name = name;
+    rec.ret_addr = ret_addr;
+    rec.unimplemented = unimplemented;
+    rec.note[0] = '\0';
+    recent_hle_head_ = (recent_hle_head_ + 1) % kRecentHleCapacity;
+    if (recent_hle_count_ < kRecentHleCapacity) {
+        ++recent_hle_count_;
     }
-    recent_hle_calls_.push_back(entry);
+    ++hle_call_count_;
+}
+
+void CpuEngine::RecordHleCall(const std::string& entry) {
+    HleCallRecord& rec = recent_hle_calls_[recent_hle_head_];
+    rec.dll = nullptr;
+    rec.name = nullptr;
+    rec.ret_addr = 0;
+    rec.unimplemented = false;
+    const size_t n = std::min(entry.size(), rec.note.size() - 1);
+    std::memcpy(rec.note.data(), entry.data(), n);
+    rec.note[n] = '\0';
+    recent_hle_head_ = (recent_hle_head_ + 1) % kRecentHleCapacity;
+    if (recent_hle_count_ < kRecentHleCapacity) {
+        ++recent_hle_count_;
+    }
+    ++hle_call_count_;
 }
 
 std::string CpuEngine::BuildStateDump(const std::string& header, uint64_t fault_addr, int access_size) const {
@@ -545,9 +570,23 @@ std::string CpuEngine::BuildStateDump(const std::string& header, uint64_t fault_
         oss << "\n";
     }
 
-    oss << "  Recent HLE calls (" << std::dec << recent_hle_calls_.size() << "):\n";
-    for (const auto& call : recent_hle_calls_) {
-        oss << "    - " << call << "\n";
+    oss << "  Recent HLE calls (" << std::dec << recent_hle_count_ << "):\n";
+    for (size_t i = 0; i < recent_hle_count_; ++i) {
+        const size_t idx = (recent_hle_count_ < kRecentHleCapacity)
+                               ? i
+                               : ((recent_hle_head_ + i) % kRecentHleCapacity);
+        const HleCallRecord& rec = recent_hle_calls_[idx];
+        oss << "    - ";
+        if (rec.note[0] != '\0') {
+            oss << rec.note.data();
+        } else {
+            oss << (rec.dll ? rec.dll : "?") << "!" << (rec.name ? rec.name : "?")
+                << " (ret=0x" << std::hex << rec.ret_addr << ")" << std::dec;
+            if (rec.unimplemented) {
+                oss << " [UNIMPL]";
+            }
+        }
+        oss << "\n";
     }
     return oss.str();
 }

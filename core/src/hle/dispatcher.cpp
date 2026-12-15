@@ -246,14 +246,8 @@ bool HleDispatcher::DispatchStub(uint32_t stub_id, Emulator& emulator, CpuEngine
     uint64_t sp = cpu.GetSP();
     uint64_t ret_addr = memory.ReadPointer(sp);
 
-    {
-        std::ostringstream oss;
-        oss << entry.dll << "!" << entry.name << " (ret=0x" << std::hex << ret_addr << ")";
-        if (!entry.implemented || !entry.handler) {
-            oss << " [UNIMPL]";
-        }
-        cpu.RecordHleCall(oss.str());
-    }
+    cpu.RecordHleCallFast(entry.dll.c_str(), entry.name.c_str(), ret_addr,
+                          (!entry.implemented || !entry.handler));
 
     uint64_t ret_val = 0;
     CallingConv eff_conv = entry.conv;

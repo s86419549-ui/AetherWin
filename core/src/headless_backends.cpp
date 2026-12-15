@@ -63,13 +63,25 @@ void HeadlessRenderBackend::SubmitClear(const D3DClearCommand& cmd) {
 void HeadlessRenderBackend::SubmitDrawCommand(const D3DDrawCommand& cmd) {
     draw_commands_.push_back(cmd);
     ++frame_draw_ops_;
+    frame_vertex_count_ += static_cast<uint32_t>(cmd.vertices.size());
 }
 
 void HeadlessRenderBackend::EndFrameAndPresent() {
     ++present_count_;
-    last_frame_stats_ = RenderFrameStats{1, 1, frame_clear_ops_, frame_draw_ops_, width_, height_, true};
+    RenderFrameStats s;
+    s.render_pass_count = 1;
+    s.encoder_count = 1;
+    s.clear_op_count = frame_clear_ops_;
+    s.draw_op_count = frame_draw_ops_;
+    s.pre_batch_draw_count = frame_draw_ops_;
+    s.vertex_count = frame_vertex_count_;
+    s.drawable_width = width_;
+    s.drawable_height = height_;
+    s.depth_attached = true;
+    last_frame_stats_ = s;
     frame_clear_ops_ = 0;
     frame_draw_ops_ = 0;
+    frame_vertex_count_ = 0;
 }
 
 RenderFrameStats HeadlessRenderBackend::GetLastFrameStats() const {
@@ -109,6 +121,7 @@ void HeadlessRenderBackend::ResetStats() {
     last_begin_clear_z_ = 1.0f;
     frame_clear_ops_ = 0;
     frame_draw_ops_ = 0;
+    frame_vertex_count_ = 0;
     last_frame_stats_ = RenderFrameStats{};
     fb_history_.clear();
     clear_commands_.clear();

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -863,7 +865,17 @@ void RegisterKernel32(Emulator& emu) {
             emu.SuspendCurrentWorker(ThreadWaitKind::Sleep, {}, false, 0, ms);
             return 0;
         }
-        emu.AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
+        if (emu.IsDeterministicClock()) {
+            emu.AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
+        } else {
+            if (ms == 0) {
+                std::this_thread::yield();
+            } else if (ms == 1) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500));
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(ms, 16U)));
+            }
+        }
         emu.StepCooperativeTasks();
         if (!emu.IsD3DDeviceActive()) {
             emu.NotifyFrameBoundary();

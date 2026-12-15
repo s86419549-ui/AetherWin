@@ -1,6 +1,7 @@
 #import "MetalRenderBackend.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -129,19 +130,56 @@ MTLScissorRect MakeScaledScissorRect(uint32_t x, uint32_t y, uint32_t w, uint32_
     return MTLScissorRect{sx, sy, sw, sh};
 }
 
+inline bool ViewportEqual(const MTLViewport& a, const MTLViewport& b) noexcept {
+    return a.originX == b.originX && a.originY == b.originY &&
+           a.width == b.width && a.height == b.height &&
+           a.znear == b.znear && a.zfar == b.zfar;
+}
+
+inline bool ScissorEqual(const MTLScissorRect& a, const MTLScissorRect& b) noexcept {
+    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
+}
+
 }  // namespace
 
 MetalRenderBackend::MetalRenderBackend() {
+    inflight_sem_ = dispatch_semaphore_create(kMaxInflightFrames);
     device_ = MTLCreateSystemDefaultDevice();
     if (device_) {
         command_queue_ = [device_ newCommandQueue];
         shader_lib_ = [device_ newDefaultLibrary];
+        for (uint32_t i = 0; i < kMaxInflightFrames; ++i) {
+            ring_buffers_[i] = [device_ newBufferWithLength:ring_alloc_.SlotCapacity(i)
+                                                    options:MTLResourceStorageModeShared];
+        }
     }
 }
 
 MetalRenderBackend::~MetalRenderBackend() {
+    if (mtk_view_) {
+        mtk_view_.paused = YES;
+        mtk_view_.delegate = nil;
+    }
+    if (inflight_sem_) {
+        // Wait for all in-flight command buffers to signal before releasing semaphore
+        uint32_t acquired = 0;
+        dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC);
+        for (uint32_t i = 0; i < kMaxInflightFrames; ++i) {
+            if (dispatch_semaphore_wait(inflight_sem_, deadline) == 0) {
+                ++acquired;
+            }
+        }
+        for (uint32_t i = 0; i < acquired; ++i) {
+            dispatch_semaphore_signal(inflight_sem_);
+        }
+        inflight_sem_ = nil;
+    }
     std::lock_guard<std::mutex> lock(mu_);
+    for (uint32_t i = 0; i < kMaxInflightFrames; ++i) {
+        ring_buffers_[i] = nil;
+    }
     textures_.clear();
+    render_tex_snapshot_.clear();
     pso_cache_.clear();
     sampler_cache_.clear();
     depth_stencil_cache_.clear();
@@ -152,11 +190,26 @@ MetalRenderBackend::~MetalRenderBackend() {
 void MetalRenderBackend::AttachMTKView(MTKView *view) {
     mtk_view_ = view;
     if (!view) return;
-    if (!device_) device_ = MTLCreateSystemDefaultDevice();
+    if (!device_) {
+        device_ = MTLCreateSystemDefaultDevice();
+        if (device_) {
+            if (!command_queue_) command_queue_ = [device_ newCommandQueue];
+            if (!shader_lib_) shader_lib_ = [device_ newDefaultLibrary];
+            for (uint32_t i = 0; i < kMaxInflightFrames; ++i) {
+                if (!ring_buffers_[i]) {
+                    ring_buffers_[i] = [device_ newBufferWithLength:ring_alloc_.SlotCapacity(i)
+                                                            options:MTLResourceStorageModeShared];
+                }
+            }
+        }
+    }
     view.device = device_;
     view.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
     view.depthStencilPixelFormat = MTLPixelFormatDepth32Float;
     view.clearDepth = 1.0;
+    view.framebufferOnly = YES;
+    CGFloat native_scale = [UIScreen mainScreen].scale;
+    view.contentScaleFactor = std::min<CGFloat>(native_scale > 0.0 ? native_scale : 2.0, 2.0);
     view.preferredFramesPerSecond = 60;
     view.enableSetNeedsDisplay = NO;
     view.paused = NO;
@@ -211,6 +264,7 @@ TextureHandle MetalRenderBackend::CreateTexture(uint32_t width, uint32_t height)
     }
     TextureHandle hnd = next_tex_handle_++;
     textures_[hnd] = tex;
+    ++textures_version_;
     return hnd;
 }
 
@@ -226,58 +280,108 @@ void MetalRenderBackend::UpdateTexture(TextureHandle handle, const uint8_t* rgba
 void MetalRenderBackend::DestroyTexture(TextureHandle handle) {
     std::lock_guard<std::mutex> lock(mu_);
     textures_.erase(handle);
+    ++textures_version_;
+}
+
+void MetalRenderBackend::EnsurePendingFrameLocked() {
+    if (pending_frame_) return;
+    if (recycle_frame_ && recycle_frame_.use_count() == 1) {
+        pending_frame_ = std::move(recycle_frame_);
+        pending_frame_->ops.clear();
+        pending_frame_->clear_flags = 0;
+        pending_frame_->clear_argb = 0xFF000000U;
+        pending_frame_->clear_z = 1.0f;
+        pending_frame_->pre_batch_draws = 0;
+        pending_frame_->total_verts = 0;
+    } else {
+        pending_frame_ = std::make_shared<FrameOps>();
+        pending_frame_->ops.reserve(128);
+    }
 }
 
 void MetalRenderBackend::BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (staging_ops_.empty()) {
-        pending_clear_flags_ |= clear_flags;
+    EnsurePendingFrameLocked();
+    if (pending_frame_->ops.empty()) {
+        pending_frame_->clear_flags |= clear_flags;
         if ((clear_flags & 1U) != 0) {
-            pending_clear_argb_ = clear_argb;
+            pending_frame_->clear_argb = clear_argb;
         }
         if ((clear_flags & 2U) != 0) {
-            pending_clear_z_ = std::clamp(clear_z, 0.0f, 1.0f);
+            pending_frame_->clear_z = std::clamp(clear_z, 0.0f, 1.0f);
         }
     }
 }
 
 void MetalRenderBackend::SubmitClear(const D3DClearCommand& cmd) {
     std::lock_guard<std::mutex> lock(mu_);
+    EnsurePendingFrameLocked();
     MetalRenderOp op;
     op.is_clear = true;
     op.clear = cmd;
-    staging_ops_.push_back(std::move(op));
+    pending_frame_->ops.push_back(std::move(op));
+}
+
+void MetalRenderBackend::SubmitDrawCommandImpl(D3DDrawCommand&& cmd) {
+    std::lock_guard<std::mutex> lock(mu_);
+    EnsurePendingFrameLocked();
+    ++pending_frame_->pre_batch_draws;
+    pending_frame_->total_verts += static_cast<uint32_t>(cmd.vertices.size());
+
+    auto& ops = pending_frame_->ops;
+    if (!ops.empty() && !ops.back().is_clear) {
+        if (TryAppendBatchedDraw(ops.back().draw, cmd)) {
+            return;
+        }
+    }
+
+    MetalRenderOp op;
+    op.is_clear = false;
+    op.draw = std::move(cmd);
+    ops.push_back(std::move(op));
 }
 
 void MetalRenderBackend::SubmitDrawCommand(const D3DDrawCommand& cmd) {
-    std::lock_guard<std::mutex> lock(mu_);
-    MetalRenderOp op;
-    op.is_clear = false;
-    op.draw = cmd;
-    staging_ops_.push_back(std::move(op));
+    D3DDrawCommand copy = cmd;
+    SubmitDrawCommandImpl(std::move(copy));
+}
+
+void MetalRenderBackend::SubmitDrawCommand(D3DDrawCommand&& cmd) {
+    SubmitDrawCommandImpl(std::move(cmd));
 }
 
 void MetalRenderBackend::EndFrameAndPresent() {
     std::lock_guard<std::mutex> lock(mu_);
-    ready_ops_ = std::move(staging_ops_);
-    staging_ops_.clear();
+    EnsurePendingFrameLocked();
+
     uint32_t clear_ops = 0;
     uint32_t draw_ops = 0;
-    for (const auto& op : ready_ops_) {
+    for (const auto& op : pending_frame_->ops) {
         if (op.is_clear) ++clear_ops;
         else ++draw_ops;
     }
-    ready_clear_flags_ = pending_clear_flags_;
-    ready_clear_argb_ = pending_clear_argb_;
-    ready_clear_z_ = pending_clear_z_;
-    pending_clear_flags_ = 0;
-    pending_clear_argb_ = 0xFF000000U;
-    pending_clear_z_ = 1.0f;
+
+    if (ready_frame_ && ready_frame_.use_count() == 1 && !recycle_frame_) {
+        recycle_frame_ = std::move(ready_frame_);
+    } else if (!recycle_frame_ && ready_frame_ && ready_frame_.use_count() == 1) {
+        recycle_frame_ = ready_frame_;
+    }
+
+    const uint32_t pre_batch_draws = pending_frame_->pre_batch_draws;
+    const uint32_t total_verts = pending_frame_->total_verts;
+    ready_frame_ = std::move(pending_frame_);
     has_gdi_fb_ = false;
+
     last_frame_stats_.render_pass_count = last_render_pass_count_;
     last_frame_stats_.encoder_count = last_encoder_count_;
     last_frame_stats_.clear_op_count = clear_ops;
     last_frame_stats_.draw_op_count = draw_ops;
+    last_frame_stats_.pre_batch_draw_count = pre_batch_draws;
+    last_frame_stats_.vertex_count = total_verts;
+    last_frame_stats_.pso_switch_count = last_pso_switches_;
+    last_frame_stats_.buf_alloc_count = last_buf_allocs_;
+    last_frame_stats_.metal_encode_us = last_metal_encode_us_;
+    last_frame_stats_.present_wait_us = last_present_wait_us_;
     last_frame_stats_.drawable_width = last_drawable_width_;
     last_frame_stats_.drawable_height = last_drawable_height_;
     last_frame_stats_.depth_attached = last_depth_attached_;
@@ -289,7 +393,7 @@ RenderFrameStats MetalRenderBackend::GetLastFrameStats() const {
 }
 
 id<MTLSamplerState> MetalRenderBackend::GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v) {
-    uint32_t key = (addr_u & 0xFFU) | ((addr_v & 0xFFU) << 8);
+    const uint32_t key = MakeSamplerCacheKey(addr_u, addr_v);
     auto it = sampler_cache_.find(key);
     if (it != sampler_cache_.end()) return it->second;
     if (!device_) return nil;
@@ -305,7 +409,7 @@ id<MTLSamplerState> MetalRenderBackend::GetOrCreateSampler(uint32_t addr_u, uint
 
 id<MTLDepthStencilState> MetalRenderBackend::GetOrCreateDepthStencilState(
     bool z_enable, bool z_write_enable, uint32_t z_func) {
-    uint32_t key = (z_enable ? 1U : 0U) | ((z_write_enable ? 1U : 0U) << 1) | ((z_func & 0xFU) << 2);
+    const uint32_t key = MakeDepthStencilCacheKey(z_enable, z_write_enable, z_func);
     auto it = depth_stencil_cache_.find(key);
     if (it != depth_stencil_cache_.end()) return it->second;
     if (!device_) return nil;
@@ -387,29 +491,49 @@ id<MTLRenderPipelineState> MetalRenderBackend::GetOrCreatePipeline(
 
 void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     if (!device_ || !command_queue_ || !view) return;
+
+    const auto t_wait0 = std::chrono::steady_clock::now();
+    if (inflight_sem_) {
+        dispatch_semaphore_wait(inflight_sem_, DISPATCH_TIME_FOREVER);
+    }
+    bool handoff_to_gpu = false;
+    struct SemGuard {
+        dispatch_semaphore_t sem;
+        bool& handoff;
+        ~SemGuard() {
+            if (sem && !handoff) {
+                dispatch_semaphore_signal(sem);
+            }
+        }
+    } sem_guard{inflight_sem_, handoff_to_gpu};
+
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     id<CAMetalDrawable> drawable = view.currentDrawable;
     if (!rpd || !drawable) return;
 
-    std::vector<MetalRenderOp> ops;
-    uint32_t clear_argb = 0xFF000000U;
-    float clear_z = 1.0f;
+    const auto t_enc0 = std::chrono::steady_clock::now();
+    const uint64_t wait_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t_enc0 - t_wait0).count());
+
+    std::shared_ptr<FrameOps> frame;
     id<MTLTexture> gdi_tex = nil;
     bool use_gdi = false;
     uint32_t vw = 640, vh = 480;
-    std::unordered_map<TextureHandle, id<MTLTexture>> tex_snapshot;
-
     {
         std::lock_guard<std::mutex> lock(mu_);
-        ops = ready_ops_;
-        clear_argb = ready_clear_argb_;
-        clear_z = ready_clear_z_;
+        frame = ready_frame_;
         gdi_tex = gdi_fb_texture_;
         use_gdi = has_gdi_fb_ && gdi_tex != nil;
         vw = virtual_width_;
         vh = virtual_height_;
-        tex_snapshot = textures_;
+        if (render_textures_version_ != textures_version_) {
+            render_tex_snapshot_ = textures_;
+            render_textures_version_ = textures_version_;
+        }
     }
+
+    const uint32_t clear_argb = frame ? frame->clear_argb : 0xFF000000U;
+    const float clear_z = frame ? frame->clear_z : 1.0f;
 
     float cr = ((clear_argb >> 16) & 0xFFU) / 255.0f;
     float cg = ((clear_argb >> 8) & 0xFFU) / 255.0f;
@@ -428,31 +552,128 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
     id<MTLCommandBuffer> cb_mtl = [command_queue_ commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb_mtl renderCommandEncoderWithDescriptor:rpd];
+    if (!cb_mtl || !enc) return;
+
     [enc setFrontFacingWinding:MTLWindingClockwise];
 
     const NSUInteger draw_w_px = std::max<NSUInteger>(1, drawable.texture.width);
     const NSUInteger draw_h_px = std::max<NSUInteger>(1, drawable.texture.height);
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        last_render_pass_count_ = 1;
-        last_encoder_count_ = (enc != nil) ? 1 : 0;
-        last_drawable_width_ = static_cast<uint32_t>(draw_w_px);
-        last_drawable_height_ = static_cast<uint32_t>(draw_h_px);
-        last_depth_attached_ = (depth_fmt != MTLPixelFormatInvalid);
-    }
     const double drawableW = static_cast<double>(draw_w_px);
     const double drawableH = static_cast<double>(draw_h_px);
+
+    const uint32_t slot = current_ring_slot_;
+    current_ring_slot_ = (current_ring_slot_ + 1) % kMaxInflightFrames;
+    ring_alloc_.BeginFrame(slot);
+    uint32_t frame_buf_allocs = 0;
+    if (!ring_buffers_[slot]) {
+        ring_buffers_[slot] = [device_ newBufferWithLength:ring_alloc_.SlotCapacity(slot)
+                                                   options:MTLResourceStorageModeShared];
+        ++frame_buf_allocs;
+    }
+    id<MTLBuffer> cur_ring = ring_buffers_[slot];
+    NSMutableArray<id<MTLBuffer>> *retired_buffers = nil;
+
+    id<MTLBuffer> bound_ring_buf = nil;
+    id<MTLRenderPipelineState> bound_pso = nil;
+    id<MTLDepthStencilState> bound_ds = nil;
+    MTLCullMode bound_cull = static_cast<MTLCullMode>(99);
+    id<MTLTexture> bound_tex = nil;
+    id<MTLSamplerState> bound_sampler = nil;
+    bool vp_set = false;
+    MTLViewport bound_vp{};
+    bool sc_set = false;
+    MTLScissorRect bound_sc{};
+    uint32_t pso_switches = 0;
+
+    auto ensure_ring_space = [&](size_t needed_bytes) {
+        size_t new_cap = 0;
+        if (ring_alloc_.Reserve(slot, needed_bytes, new_cap) || !cur_ring) {
+            if (cur_ring) {
+                if (!retired_buffers) retired_buffers = [NSMutableArray array];
+                [retired_buffers addObject:cur_ring];
+            }
+            const size_t alloc_cap = new_cap ? new_cap : ring_alloc_.SlotCapacity(slot);
+            cur_ring = [device_ newBufferWithLength:alloc_cap options:MTLResourceStorageModeShared];
+            ring_buffers_[slot] = cur_ring;
+            ++frame_buf_allocs;
+            bound_ring_buf = nil;
+        }
+    };
+
+    auto alloc_ring = [&](size_t bytes, size_t align, size_t& out_off) -> uint8_t* {
+        auto res = ring_alloc_.Allocate(slot, bytes, align);
+        if (res.grew || !cur_ring) {
+            if (cur_ring) {
+                if (!retired_buffers) retired_buffers = [NSMutableArray array];
+                [retired_buffers addObject:cur_ring];
+            }
+            cur_ring = [device_ newBufferWithLength:res.new_capacity options:MTLResourceStorageModeShared];
+            ring_buffers_[slot] = cur_ring;
+            ++frame_buf_allocs;
+            bound_ring_buf = nil;
+        }
+        out_off = res.offset;
+        return cur_ring ? (static_cast<uint8_t*>(cur_ring.contents) + res.offset) : nullptr;
+    };
+
+    auto bind_vtx_uniform_offsets = [&](size_t vtx_off, size_t uni_off) {
+        if (cur_ring != bound_ring_buf) {
+            [enc setVertexBuffer:cur_ring offset:vtx_off atIndex:0];
+            [enc setVertexBuffer:cur_ring offset:uni_off atIndex:1];
+            [enc setFragmentBuffer:cur_ring offset:uni_off atIndex:1];
+            bound_ring_buf = cur_ring;
+        } else {
+            [enc setVertexBufferOffset:vtx_off atIndex:0];
+            [enc setVertexBufferOffset:uni_off atIndex:1];
+            [enc setFragmentBufferOffset:uni_off atIndex:1];
+        }
+    };
+
+    auto set_pso = [&](id<MTLRenderPipelineState> pso) {
+        if (pso && pso != bound_pso) {
+            [enc setRenderPipelineState:pso];
+            bound_pso = pso;
+            ++pso_switches;
+        }
+    };
+    auto set_ds = [&](id<MTLDepthStencilState> ds) {
+        if (ds && ds != bound_ds) {
+            [enc setDepthStencilState:ds];
+            bound_ds = ds;
+        }
+    };
+    auto set_cull = [&](MTLCullMode cull) {
+        if (cull != bound_cull) {
+            [enc setCullMode:cull];
+            bound_cull = cull;
+        }
+    };
+    auto set_vp = [&](const MTLViewport& vp) {
+        if (!vp_set || !ViewportEqual(vp, bound_vp)) {
+            [enc setViewport:vp];
+            bound_vp = vp;
+            vp_set = true;
+        }
+    };
+    auto set_sc = [&](const MTLScissorRect& sc) {
+        if (!sc_set || !ScissorEqual(sc, bound_sc)) {
+            [enc setScissorRect:sc];
+            bound_sc = sc;
+            sc_set = true;
+        }
+    };
+
     const MTLScissorRect full_scissor = {0, 0, draw_w_px, draw_h_px};
 
     if (use_gdi) {
         id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
             true, true, false, 2, 1, 1, true, view.colorPixelFormat, depth_fmt);
         if (pso) {
-            [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
-            [enc setScissorRect:full_scissor];
-            [enc setCullMode:MTLCullModeNone];
-            [enc setDepthStencilState:GetOrCreateDepthStencilState(false, false, 8)];
-            [enc setRenderPipelineState:pso];
+            set_vp((MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0});
+            set_sc(full_scissor);
+            set_cull(MTLCullModeNone);
+            set_ds(GetOrCreateDepthStencilState(false, false, 8));
+            set_pso(pso);
             MetalVertex quad[4] = {
                 {{0, 0, 0, 1}, {1, 1, 1, 1}, {0, 0}},
                 {{(float)vw, 0, 0, 1}, {1, 1, 1, 1}, {1, 0}},
@@ -469,15 +690,24 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.textureFactor[0] = u.textureFactor[1] = u.textureFactor[2] = u.textureFactor[3] = 1.0f;
             u.tssColor[0] = 4; u.tssColor[1] = 2; u.tssColor[2] = 0;
             u.tssAlpha[0] = 2; u.tssAlpha[1] = 2; u.tssAlpha[2] = 0;
-            [enc setVertexBytes:quad length:sizeof(quad) atIndex:0];
-            [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
-            [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-            [enc setFragmentTexture:gdi_tex atIndex:0];
-            [enc setFragmentSamplerState:GetOrCreateSampler(3, 3) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+            ensure_ring_space(sizeof(quad) + sizeof(u) + 512);
+            size_t vtx_off = 0, uni_off = 0;
+            if (uint8_t* vp = alloc_ring(sizeof(quad), 16, vtx_off)) {
+                std::memcpy(vp, quad, sizeof(quad));
+            }
+            if (uint8_t* up = alloc_ring(sizeof(u), 256, uni_off)) {
+                std::memcpy(up, &u, sizeof(u));
+            }
+            if (cur_ring) {
+                bind_vtx_uniform_offsets(vtx_off, uni_off);
+                [enc setFragmentTexture:gdi_tex atIndex:0];
+                [enc setFragmentSamplerState:GetOrCreateSampler(3, 3) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
         }
-    } else {
-        for (const auto& op : ops) {
+    } else if (frame) {
+        for (const auto& op : frame->ops) {
             if (op.is_clear) {
                 const auto& clr = op.clear;
                 const bool clear_target = (clr.flags & 1U) != 0;
@@ -490,12 +720,12 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 const uint32_t bbw = std::max<uint32_t>(1, clr.backbuffer_width ? clr.backbuffer_width : vw);
                 const uint32_t bbh = std::max<uint32_t>(1, clr.backbuffer_height ? clr.backbuffer_height : vh);
 
-                [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
-                [enc setScissorRect:MakeScaledScissorRect(clr.x, clr.y, clr.width, clr.height,
-                                                          bbw, bbh, draw_w_px, draw_h_px)];
-                [enc setCullMode:MTLCullModeNone];
-                [enc setDepthStencilState:GetOrCreateDepthStencilState(clear_depth, clear_depth, 8)];
-                [enc setRenderPipelineState:pso];
+                set_vp((MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0});
+                set_sc(MakeScaledScissorRect(clr.x, clr.y, clr.width, clr.height,
+                                             bbw, bbh, draw_w_px, draw_h_px));
+                set_cull(MTLCullModeNone);
+                set_ds(GetOrCreateDepthStencilState(clear_depth, clear_depth, 8));
+                set_pso(pso);
 
                 const float r = ((clr.argb >> 16) & 0xFFU) / 255.0f;
                 const float g = ((clr.argb >> 8) & 0xFFU) / 255.0f;
@@ -521,29 +751,38 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 u.textureFactor[0] = u.textureFactor[1] = u.textureFactor[2] = u.textureFactor[3] = 1.0f;
                 u.tssColor[0] = 2; u.tssColor[1] = 0; u.tssColor[2] = 0;
                 u.tssAlpha[0] = 2; u.tssAlpha[1] = 0; u.tssAlpha[2] = 0;
-                [enc setVertexBytes:quad length:sizeof(quad) atIndex:0];
-                [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
-                [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+
+                ensure_ring_space(sizeof(quad) + sizeof(u) + 512);
+                size_t vtx_off = 0, uni_off = 0;
+                if (uint8_t* vp = alloc_ring(sizeof(quad), 16, vtx_off)) {
+                    std::memcpy(vp, quad, sizeof(quad));
+                }
+                if (uint8_t* up = alloc_ring(sizeof(u), 256, uni_off)) {
+                    std::memcpy(up, &u, sizeof(u));
+                }
+                if (cur_ring) {
+                    bind_vtx_uniform_offsets(vtx_off, uni_off);
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                }
                 continue;
             }
 
             const auto& cmd = op.draw;
             if (cmd.vertices.empty()) continue;
-            id<MTLTexture> bound_tex = nil;
+            id<MTLTexture> tex_obj = nil;
             if (cmd.texture != 0) {
-                auto it = tex_snapshot.find(cmd.texture);
-                if (it != tex_snapshot.end()) bound_tex = it->second;
+                auto it = render_tex_snapshot_.find(cmd.texture);
+                if (it != render_tex_snapshot_.end()) tex_obj = it->second;
             }
-            bool textured = (bound_tex != nil);
+            const bool textured = (tex_obj != nil);
             id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
                 cmd.is_2d_rhw, textured, cmd.alpha_blend_enable,
                 cmd.src_blend, cmd.dst_blend, cmd.blend_op, true, view.colorPixelFormat, depth_fmt);
             if (!pso) continue;
 
-            [enc setRenderPipelineState:pso];
-            [enc setDepthStencilState:GetOrCreateDepthStencilState(cmd.z_enable, cmd.z_write_enable, cmd.z_func)];
-            [enc setCullMode:(cmd.is_2d_rhw ? MTLCullModeNone : ToMtlCullMode(cmd.cull_mode))];
+            set_pso(pso);
+            set_ds(GetOrCreateDepthStencilState(cmd.z_enable, cmd.z_write_enable, cmd.z_func));
+            set_cull(cmd.is_2d_rhw ? MTLCullModeNone : ToMtlCullMode(cmd.cull_mode));
 
             const uint32_t bbw = std::max<uint32_t>(1, cmd.backbuffer_width ? cmd.backbuffer_width : vw);
             const uint32_t bbh = std::max<uint32_t>(1, cmd.backbuffer_height ? cmd.backbuffer_height : vh);
@@ -553,10 +792,10 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             std::memcpy(u.mv, cmd.mv.data(), sizeof(u.mv));
             std::memcpy(u.texMat0, cmd.tex0_matrix.data(), sizeof(u.texMat0));
             if (cmd.is_2d_rhw) {
-                [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
-                [enc setScissorRect:MakeScaledScissorRect(cmd.viewport_x, cmd.viewport_y,
-                                                          cmd.viewport_width, cmd.viewport_height,
-                                                          bbw, bbh, draw_w_px, draw_h_px)];
+                set_vp((MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0});
+                set_sc(MakeScaledScissorRect(cmd.viewport_x, cmd.viewport_y,
+                                             cmd.viewport_width, cmd.viewport_height,
+                                             bbw, bbh, draw_w_px, draw_h_px));
                 u.viewport[0] = 0.0f;
                 u.viewport[1] = 0.0f;
                 u.viewport[2] = static_cast<float>(bbw);
@@ -568,10 +807,10 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 double vhd = std::max(1.0, (static_cast<double>(std::max<uint32_t>(1, cmd.viewport_height)) / bbh) * drawableH);
                 double znear = std::clamp<double>(cmd.viewport_min_z, 0.0, 1.0);
                 double zfar = std::max(znear, std::clamp<double>(cmd.viewport_max_z, 0.0, 1.0));
-                [enc setViewport:(MTLViewport){vx, vy, vwd, vhd, znear, zfar}];
-                [enc setScissorRect:MakeScaledScissorRect(cmd.viewport_x, cmd.viewport_y,
-                                                          cmd.viewport_width, cmd.viewport_height,
-                                                          bbw, bbh, draw_w_px, draw_h_px)];
+                set_vp((MTLViewport){vx, vy, vwd, vhd, znear, zfar});
+                set_sc(MakeScaledScissorRect(cmd.viewport_x, cmd.viewport_y,
+                                             cmd.viewport_width, cmd.viewport_height,
+                                             bbw, bbh, draw_w_px, draw_h_px));
                 u.viewport[0] = static_cast<float>(cmd.viewport_x);
                 u.viewport[1] = static_cast<float>(cmd.viewport_y);
                 u.viewport[2] = static_cast<float>(std::max<uint32_t>(1, cmd.viewport_width));
@@ -613,30 +852,45 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.tssAlpha[3] = 0;
 
             const size_t vtx_bytes = cmd.vertices.size() * sizeof(MetalVertex);
-            if (vtx_bytes <= 4096) {
-                [enc setVertexBytes:cmd.vertices.data() length:vtx_bytes atIndex:0];
-            } else {
-                id<MTLBuffer> vb = [device_ newBufferWithBytes:cmd.vertices.data()
-                                                        length:vtx_bytes
-                                                       options:MTLResourceStorageModeShared];
-                [enc setVertexBuffer:vb offset:0 atIndex:0];
-            }
-            [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
-            [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
-            if (textured) {
-                [enc setFragmentTexture:bound_tex atIndex:0];
-                [enc setFragmentSamplerState:GetOrCreateSampler(cmd.address_u, cmd.address_v) atIndex:0];
+            const size_t idx_bytes = cmd.indices.size() * sizeof(uint16_t);
+            ensure_ring_space(vtx_bytes + sizeof(FrameUniforms) + idx_bytes + 512);
+
+            size_t vtx_off = 0, uni_off = 0, idx_off = 0;
+            uint8_t* vp = alloc_ring(vtx_bytes, 16, vtx_off);
+            if (!vp) continue;
+            std::memcpy(vp, cmd.vertices.data(), vtx_bytes);
+
+            uint8_t* up = alloc_ring(sizeof(u), 256, uni_off);
+            if (!up) continue;
+            std::memcpy(up, &u, sizeof(u));
+
+            uint8_t* ip = nullptr;
+            if (!cmd.indices.empty()) {
+                ip = alloc_ring(idx_bytes, 16, idx_off);
+                if (!ip) continue;
+                std::memcpy(ip, cmd.indices.data(), idx_bytes);
             }
 
-            if (!cmd.indices.empty()) {
-                id<MTLBuffer> ib = [device_ newBufferWithBytes:cmd.indices.data()
-                                                        length:cmd.indices.size() * sizeof(uint16_t)
-                                                       options:MTLResourceStorageModeShared];
+            bind_vtx_uniform_offsets(vtx_off, uni_off);
+
+            if (textured) {
+                if (tex_obj != bound_tex) {
+                    [enc setFragmentTexture:tex_obj atIndex:0];
+                    bound_tex = tex_obj;
+                }
+                id<MTLSamplerState> smp = GetOrCreateSampler(cmd.address_u, cmd.address_v);
+                if (smp && smp != bound_sampler) {
+                    [enc setFragmentSamplerState:smp atIndex:0];
+                    bound_sampler = smp;
+                }
+            }
+
+            if (ip) {
                 [enc drawIndexedPrimitives:ToMtlPrimitive(cmd.primitive_type)
                                 indexCount:cmd.indices.size()
                                  indexType:MTLIndexTypeUInt16
-                               indexBuffer:ib
-                         indexBufferOffset:0];
+                               indexBuffer:cur_ring
+                         indexBufferOffset:idx_off];
             } else {
                 [enc drawPrimitives:ToMtlPrimitive(cmd.primitive_type)
                         vertexStart:0
@@ -646,6 +900,33 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     }
 
     [enc endEncoding];
+
+    const auto t_enc1 = std::chrono::steady_clock::now();
+    const uint64_t encode_us = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t_enc1 - t_enc0).count());
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_render_pass_count_ = 1;
+        last_encoder_count_ = (enc != nil) ? 1 : 0;
+        last_drawable_width_ = static_cast<uint32_t>(draw_w_px);
+        last_drawable_height_ = static_cast<uint32_t>(draw_h_px);
+        last_depth_attached_ = (depth_fmt != MTLPixelFormatInvalid);
+        last_pso_switches_ = pso_switches;
+        last_buf_allocs_ = frame_buf_allocs;
+        last_metal_encode_us_ = encode_us;
+        last_present_wait_us_ = wait_us;
+    }
+
+    if (inflight_sem_) {
+        dispatch_semaphore_t sem = inflight_sem_;
+        [cb_mtl addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull cb) {
+            (void)cb;
+            (void)retired_buffers;
+            dispatch_semaphore_signal(sem);
+        }];
+        handoff_to_gpu = true;
+    }
     [cb_mtl presentDrawable:drawable];
     [cb_mtl commit];
 }

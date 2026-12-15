@@ -76,7 +76,14 @@ public:
     CpuContextSnapshot SaveContext() const;
     bool RestoreContext(const CpuContextSnapshot& snapshot);
 
+    void RecordHleCallFast(const char* dll, const char* name, uint64_t ret_addr, bool unimplemented) noexcept;
     void RecordHleCall(const std::string& entry);
+    uint64_t HleCallCount() const noexcept { return hle_call_count_; }
+    uint64_t ConsumeHleCallCount() noexcept {
+        uint64_t v = hle_call_count_;
+        hle_call_count_ = 0;
+        return v;
+    }
     std::string BuildStateDump(const std::string& header, uint64_t fault_addr = 0, int access_size = 0) const;
     std::string BuildCrashReport(const std::string& reason, uint64_t fault_addr = 0, int access_size = 0) const;
 
@@ -103,11 +110,23 @@ private:
     uint64_t stub_size_ = 0;
     uint64_t return_sentinel_ = 0;
 
+    struct HleCallRecord {
+        const char* dll = nullptr;
+        const char* name = nullptr;
+        uint64_t ret_addr = 0;
+        bool unimplemented = false;
+        std::array<char, 96> note{};
+    };
+    static constexpr size_t kRecentHleCapacity = 64;
+
     std::optional<uint32_t> pending_stub_id_;
     bool faulted_ = false;
     bool stop_requested_ = false;
     std::string last_fault_report_;
-    std::deque<std::string> recent_hle_calls_;
+    std::array<HleCallRecord, kRecentHleCapacity> recent_hle_calls_{};
+    size_t recent_hle_head_ = 0;
+    size_t recent_hle_count_ = 0;
+    uint64_t hle_call_count_ = 0;
 
     std::vector<size_t> hook_handles_;
 };

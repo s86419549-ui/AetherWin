@@ -115,6 +115,12 @@ struct RenderFrameStats {
     uint32_t encoder_count = 1;
     uint32_t clear_op_count = 0;
     uint32_t draw_op_count = 0;
+    uint32_t pre_batch_draw_count = 0;
+    uint32_t vertex_count = 0;
+    uint32_t pso_switch_count = 0;
+    uint32_t buf_alloc_count = 0;
+    uint64_t metal_encode_us = 0;
+    uint64_t present_wait_us = 0;
     uint32_t drawable_width = 0;
     uint32_t drawable_height = 0;
     bool depth_attached = false;
@@ -134,6 +140,9 @@ public:
     virtual void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) = 0;
     virtual void SubmitClear(const D3DClearCommand& cmd) = 0;
     virtual void SubmitDrawCommand(const D3DDrawCommand& cmd) = 0;
+    virtual void SubmitDrawCommand(D3DDrawCommand&& cmd) {
+        SubmitDrawCommand(static_cast<const D3DDrawCommand&>(cmd));
+    }
     virtual void EndFrameAndPresent() = 0;
     virtual RenderFrameStats GetLastFrameStats() const { return {}; }
 };

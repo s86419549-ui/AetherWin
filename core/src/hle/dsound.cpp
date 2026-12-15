@@ -57,6 +57,10 @@ struct SoundBufferImpl {
     float env_gain = 0.0f;
     bool fading_out = false;
 
+    // Lock-free snapshots updated under DirectSoundState::mu by mixer / transport ops
+    std::atomic<uint32_t> cached_play_bytes{0};
+    std::atomic<uint32_t> cached_write_bytes{0};
+
     // Last Lock range (fallback if Unlock passes 0 bytes)
     uint32_t last_lock_off1 = 0;
     uint32_t last_lock_len1 = 0;
@@ -78,6 +82,8 @@ struct DirectSoundState {
     std::atomic<uint64_t> notify_fires{0};
     std::chrono::steady_clock::time_point last_stats_log{};
     bool has_logged_stats = false;
+    std::vector<uint8_t> unlock_scratch1;
+    std::vector<uint8_t> unlock_scratch2;
 };
 
 std::shared_ptr<DirectSoundState> GetDsState(Emulator& emu) {
@@ -131,6 +137,13 @@ uint32_t ComputeWriteBytePosLocked(const SoundBufferImpl& buf, uint32_t play_byt
     uint32_t ahead_frames = std::clamp<uint32_t>((buf.frequency * 15U) / 1000U, 1U, total_frames - 1U);
     uint32_t ahead_bytes = ahead_frames * frame_bytes;
     return (play_bytes + ahead_bytes) % buf.shared_pcm->buffer_bytes;
+}
+
+void SyncCachedPositionsLocked(SoundBufferImpl& buf) noexcept {
+    const uint32_t pb = ComputePlayBytePosLocked(buf);
+    const uint32_t wb = ComputeWriteBytePosLocked(buf, pb);
+    buf.cached_play_bytes.store(pb, std::memory_order_release);
+    buf.cached_write_bytes.store(wb, std::memory_order_release);
 }
 
 void FireCrossedNotifications(DirectSoundState& st, const SoundBufferImpl& buf,
@@ -268,6 +281,7 @@ void MixActiveBuffersFloat(DirectSoundState& st, float* out_interleaved, size_t 
                     if (stopped_now || advanced != 0.0 || !buf->notify_positions.empty()) {
                         FireCrossedNotifications(st, *buf, old_bytes, new_bytes, pcm.buffer_bytes, wrapped_full, stopped_now);
                     }
+                    SyncCachedPositionsLocked(*buf);
                 }
             }
         }
@@ -404,10 +418,15 @@ uint64_t CreateSoundNotifyCom(Emulator& emu, std::shared_ptr<SoundBufferImpl> bu
     return GetComStore(emu)->CreateObject(emu, "IDirectSoundNotify", m, std::move(buf));
 }
 
-uint64_t CreateBufferComObject(Emulator& emu, std::shared_ptr<SoundBufferImpl> impl);
+uint64_t CreateBufferComObject(Emulator& emu, const std::shared_ptr<DirectSoundState>& st,
+                               std::shared_ptr<SoundBufferImpl> impl);
 
-std::vector<ComMethodDesc> BuildSoundBufferMethods() {
-    auto com = [](Emulator& e) { return GetComStore(e); };
+std::vector<ComMethodDesc> BuildSoundBufferMethods(const std::shared_ptr<DirectSoundState>& st) {
+    std::weak_ptr<DirectSoundState> st_weak = st;
+    auto resolve_st = [st_weak](Emulator& e) -> std::shared_ptr<DirectSoundState> {
+        if (auto locked = st_weak.lock()) return locked;
+        return GetDsState(e);
+    };
     return {
         {"QueryInterface", 3, [](HleContext& ctx) -> uint64_t {
             uint64_t riid = ctx.Arg(1);
@@ -424,8 +443,8 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
             GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0));
             return 0;
         }},
-        {"AddRef", 1, [com](HleContext& ctx) -> uint64_t { return com(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }},
-        {"Release", 1, [com](HleContext& ctx) -> uint64_t { return com(ctx.GetEmulator())->Release(ctx.Arg(0)); }},
+        {"AddRef", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }},
+        {"Release", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->Release(ctx.Arg(0)); }},
         {"GetCaps", 2, [](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             uint64_t p = ctx.Arg(1);
@@ -434,18 +453,13 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
             ctx.Memory().WriteU32(p + 8, sz);
             return 0;
         }},
-        {"GetCurrentPosition", 3, [](HleContext& ctx) -> uint64_t {
+        {"GetCurrentPosition", 3, [resolve_st](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             if (!buf || !buf->shared_pcm) return 0x80070057ULL;
-            auto st = GetDsState(ctx.GetEmulator());
-            st->get_pos_calls.fetch_add(1, std::memory_order_relaxed);
-            uint32_t play_bytes = 0;
-            uint32_t write_bytes = 0;
-            {
-                std::lock_guard<std::mutex> lock(st->mu);
-                play_bytes = ComputePlayBytePosLocked(*buf);
-                write_bytes = ComputeWriteBytePosLocked(*buf, play_bytes);
-            }
+            auto state = resolve_st(ctx.GetEmulator());
+            state->get_pos_calls.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t play_bytes = buf->cached_play_bytes.load(std::memory_order_acquire);
+            const uint32_t write_bytes = buf->cached_write_bytes.load(std::memory_order_acquire);
             if (ctx.Arg(1)) ctx.Memory().WriteU32(ctx.Arg(1), play_bytes);
             if (ctx.Arg(2)) ctx.Memory().WriteU32(ctx.Arg(2), write_bytes);
             return 0;
@@ -534,11 +548,11 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
             if (pdw2) ctx.Memory().WriteU32(pdw2, part2);
             return 0;
         }},
-        {"Play", 4, [](HleContext& ctx) -> uint64_t {
+        {"Play", 4, [resolve_st](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             if (!buf) return 0x80070057ULL;
             uint32_t flags = static_cast<uint32_t>(ctx.Arg(3));
-            auto st = GetDsState(ctx.GetEmulator());
+            auto st = resolve_st(ctx.GetEmulator());
             bool should_log = false;
             uint32_t buf_bytes = 0;
             {
@@ -547,6 +561,7 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
                 buf->fading_out = false;
                 buf->looping = (flags & kDsbPlayLooping) != 0;
                 buf->env_gain = 0.0f;  // smooth 2.5ms fade-in prevents start/retrigger click
+                SyncCachedPositionsLocked(*buf);
                 if (!buf->logged_first_play && !buf->is_primary) {
                     buf->logged_first_play = true;
                     should_log = true;
@@ -567,13 +582,13 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
             }
             return 0;
         }},
-        {"SetCurrentPosition", 2, [](HleContext& ctx) -> uint64_t {
+        {"SetCurrentPosition", 2, [resolve_st](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             if (!buf || !buf->shared_pcm) return 0x80070057ULL;
             uint32_t pos = static_cast<uint32_t>(ctx.Arg(1));
             uint32_t frame_bytes = ComputeFrameBytes(*buf);
             uint32_t total_frames = std::max<uint32_t>(1, buf->shared_pcm->buffer_bytes / frame_bytes);
-            auto st = GetDsState(ctx.GetEmulator());
+            auto st = resolve_st(ctx.GetEmulator());
             {
                 std::lock_guard<std::mutex> lock(st->mu);
                 uint32_t target_frame = (pos / frame_bytes) % total_frames;
@@ -581,6 +596,7 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
                 if (buf->playing) {
                     buf->env_gain = 0.0f;
                 }
+                SyncCachedPositionsLocked(*buf);
             }
             return 0;
         }},
@@ -625,19 +641,20 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
             }
             return 0;
         }},
-        {"Stop", 1, [](HleContext& ctx) -> uint64_t {
+        {"Stop", 1, [resolve_st](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             if (buf) {
-                auto st = GetDsState(ctx.GetEmulator());
+                auto st = resolve_st(ctx.GetEmulator());
                 std::lock_guard<std::mutex> lock(st->mu);
                 if (buf->playing) {
                     buf->playing = false;
                     buf->fading_out = (buf->env_gain > 0.0f);
                 }
+                SyncCachedPositionsLocked(*buf);
             }
             return 0;
         }},
-        {"Unlock", 5, [](HleContext& ctx) -> uint64_t {
+        {"Unlock", 5, [resolve_st](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             if (!buf || !buf->shared_pcm || buf->shared_pcm->guest_buf == 0) return 0;
             uint64_t ptr1 = ctx.Arg(1);
@@ -660,23 +677,31 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
                 len2 = std::min(bytes2, buf_bytes - off2);
             }
 
-            std::vector<uint8_t> tmp1(len1);
-            std::vector<uint8_t> tmp2(len2);
-            if (len1 > 0) ctx.Memory().ReadBytes(guest_base + off1, tmp1.data(), len1);
-            if (len2 > 0) ctx.Memory().ReadBytes(guest_base + off2, tmp2.data(), len2);
-
-            auto st = GetDsState(ctx.GetEmulator());
+            auto st = resolve_st(ctx.GetEmulator());
             st->unlock_calls.fetch_add(1, std::memory_order_relaxed);
+            auto& mem = ctx.Memory();
+            const uint8_t* src1 = (len1 > 0) ? mem.TranslateGuestPtr(guest_base + off1, len1) : nullptr;
+            const uint8_t* src2 = (len2 > 0) ? mem.TranslateGuestPtr(guest_base + off2, len2) : nullptr;
+            if (len1 > 0 && !src1) {
+                st->unlock_scratch1.resize(len1);
+                mem.ReadBytes(guest_base + off1, st->unlock_scratch1.data(), len1);
+                src1 = st->unlock_scratch1.data();
+            }
+            if (len2 > 0 && !src2) {
+                st->unlock_scratch2.resize(len2);
+                mem.ReadBytes(guest_base + off2, st->unlock_scratch2.data(), len2);
+                src2 = st->unlock_scratch2.data();
+            }
             {
                 std::lock_guard<std::mutex> lock(st->mu);
                 if (pcm.host_pcm.size() != buf_bytes) {
                     pcm.host_pcm.resize(buf_bytes, 0);
                 }
-                if (len1 > 0) {
-                    std::memcpy(pcm.host_pcm.data() + off1, tmp1.data(), len1);
+                if (len1 > 0 && src1) {
+                    std::memcpy(pcm.host_pcm.data() + off1, src1, len1);
                 }
-                if (len2 > 0) {
-                    std::memcpy(pcm.host_pcm.data() + off2, tmp2.data(), len2);
+                if (len2 > 0 && src2) {
+                    std::memcpy(pcm.host_pcm.data() + off2, src2, len2);
                 }
                 ++pcm.unlock_write_count;
                 pcm.total_bytes_written += static_cast<uint64_t>(len1) + len2;
@@ -687,8 +712,9 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods() {
     };
 }
 
-uint64_t CreateBufferComObject(Emulator& emu, std::shared_ptr<SoundBufferImpl> impl) {
-    return GetComStore(emu)->CreateObject(emu, "IDirectSoundBuffer", BuildSoundBufferMethods(), std::move(impl));
+uint64_t CreateBufferComObject(Emulator& emu, const std::shared_ptr<DirectSoundState>& st,
+                               std::shared_ptr<SoundBufferImpl> impl) {
+    return GetComStore(emu)->CreateObject(emu, "IDirectSoundBuffer", BuildSoundBufferMethods(st), std::move(impl));
 }
 
 uint64_t CreateDirectSound8Object(Emulator& emu) {
@@ -759,7 +785,7 @@ uint64_t CreateDirectSound8Object(Emulator& emu) {
                 ctx.GetEmulator().Log(LogLevel::Info, msg);
             }
 
-            uint64_t obj = CreateBufferComObject(ctx.GetEmulator(), impl);
+            uint64_t obj = CreateBufferComObject(ctx.GetEmulator(), st_local, impl);
             mem.WritePointer(ppbuf, obj);
             return 0;
         }},
@@ -787,7 +813,7 @@ uint64_t CreateDirectSound8Object(Emulator& emu) {
                 dup->id = st_local->next_buffer_id++;
                 st_local->buffers.push_back(dup);
             }
-            ctx.Memory().WritePointer(ppdup, CreateBufferComObject(ctx.GetEmulator(), dup));
+            ctx.Memory().WritePointer(ppdup, CreateBufferComObject(ctx.GetEmulator(), st_local, dup));
             return 0;
         }},
         {"SetCooperativeLevel", 3, [](HleContext&) -> uint64_t { return 0; }},

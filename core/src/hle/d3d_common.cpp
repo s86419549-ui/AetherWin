@@ -1,6 +1,7 @@
 #include "aetherwin/hle/d3d_common.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -206,6 +207,19 @@ const char* AddressModeName(uint32_t a) {
     }
 }
 
+struct ScopedD3DTimer {
+    Emulator& emu;
+    std::chrono::steady_clock::time_point t0;
+    explicit ScopedD3DTimer(Emulator& e) noexcept : emu(e), t0(std::chrono::steady_clock::now()) {}
+    ~ScopedD3DTimer() {
+        auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        if (dt > 0) {
+            emu.AddD3DTimeUs(static_cast<uint64_t>(dt));
+        }
+    }
+};
+
 }  // namespace
 
 D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
@@ -220,6 +234,10 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
     proj_mat_ = IdentityMatrix();
     for (auto& tm : tex_mats_) {
         tm = IdentityMatrix();
+    }
+    render_states_.fill(0);
+    for (auto& tss : tss_states_) {
+        tss.fill(0);
     }
     render_states_[kD3dRsAlphaBlendEnable] = 0;
     render_states_[kD3dRsSrcBlend] = 5;   // D3DBLEND_SRCALPHA
@@ -584,7 +602,7 @@ void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
     MetalVertex v3{{fw,   fh,   0.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {1.0f, 1.0f}};
     cmd.vertices = {v0, v1, v2, v3};
     cmd.indices = {0, 1, 2, 1, 3, 2};
-    rb->SubmitDrawCommand(cmd);
+    rb->SubmitDrawCommand(std::move(cmd));
     bb_dirty_ = false;
     ++frame_draw_calls_;
     ++frame_rhw_draw_calls_;
@@ -598,17 +616,28 @@ void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
 }
 
 void D3DDeviceState::SetRenderState(uint32_t state, uint32_t value) {
-    render_states_[state] = value;
+    if (state < render_states_.size()) {
+        render_states_[state] = value;
+    } else {
+        extra_render_states_[state] = value;
+    }
 }
 
 uint32_t D3DDeviceState::GetRenderState(uint32_t state) const {
-    auto it = render_states_.find(state);
-    return (it != render_states_.end()) ? it->second : 0;
+    if (state < render_states_.size()) {
+        return render_states_[state];
+    }
+    auto it = extra_render_states_.find(state);
+    return (it != extra_render_states_.end()) ? it->second : 0;
 }
 
 void D3DDeviceState::SetTextureStageState(uint32_t stage, uint32_t type, uint32_t value) {
     if (stage >= tss_states_.size()) return;
-    tss_states_[stage][type] = value;
+    if (type < tss_states_[stage].size()) {
+        tss_states_[stage][type] = value;
+    } else {
+        extra_tss_states_[stage][type] = value;
+    }
     if (type == kD3dTssAddressU) {
         sampler_addr_u_[stage] = value;
     } else if (type == kD3dTssAddressV) {
@@ -622,8 +651,11 @@ void D3DDeviceState::SetTextureStageState(uint32_t stage, uint32_t type, uint32_
 
 uint32_t D3DDeviceState::GetTextureStageState(uint32_t stage, uint32_t type) const {
     if (stage >= tss_states_.size()) return 0;
-    auto it = tss_states_[stage].find(type);
-    return (it != tss_states_[stage].end()) ? it->second : 0;
+    if (type < tss_states_[stage].size()) {
+        return tss_states_[stage][type];
+    }
+    auto it = extra_tss_states_[stage].find(type);
+    return (it != extra_tss_states_[stage].end()) ? it->second : 0;
 }
 
 void D3DDeviceState::SetSamplerAddressMode(uint32_t stage, bool is_v, uint32_t value) {
@@ -722,6 +754,7 @@ void D3DDeviceState::SetIndices(std::shared_ptr<D3DBufferImpl> ib, uint32_t base
 }
 
 void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::vector<D3DRect>& rects) {
+    ScopedD3DTimer d3d_timer(emu_);
     CheckPendingDumpTriggersAtFrameStart();
     ++frame_clear_count_;
 
@@ -765,15 +798,20 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
         }
     }
 
-    char clear_buf[160];
-    std::snprintf(clear_buf, sizeof(clear_buf),
-                  "Clear(flags=0x%X, argb=0x%08X, z=%.3f, rects=%zu, eff=%zu, vp=(%u,%u,%ux%u), frameDraws=%llu)",
-                  flags, argb, z, rects.size(), eff_rects.size(), vp_x_, vp_y_, vp_w_, vp_h_,
-                  static_cast<unsigned long long>(frame_draw_calls_));
-    TraceFirstTexturedFrame(clear_buf);
-    if (trace_3d_frames_remaining_ > 0 && trace_3d_active_this_frame_ && trace_3d_lines_ < 96) {
-        ++trace_3d_lines_;
-        emu_.Log(LogLevel::Info, std::string("[D3D][TRACE] 3D ") + clear_buf);
+    const bool need_clear_trace =
+        (created_textures_ > 0 && !frame_trace_done_) ||
+        (trace_3d_frames_remaining_ > 0 && trace_3d_active_this_frame_ && trace_3d_lines_ < 96);
+    if (need_clear_trace) {
+        char clear_buf[160];
+        std::snprintf(clear_buf, sizeof(clear_buf),
+                      "Clear(flags=0x%X, argb=0x%08X, z=%.3f, rects=%zu, eff=%zu, vp=(%u,%u,%ux%u), frameDraws=%llu)",
+                      flags, argb, z, rects.size(), eff_rects.size(), vp_x_, vp_y_, vp_w_, vp_h_,
+                      static_cast<unsigned long long>(frame_draw_calls_));
+        TraceFirstTexturedFrame(clear_buf);
+        if (trace_3d_frames_remaining_ > 0 && trace_3d_active_this_frame_ && trace_3d_lines_ < 96) {
+            ++trace_3d_lines_;
+            emu_.Log(LogLevel::Info, std::string("[D3D][TRACE] 3D ") + clear_buf);
+        }
     }
 
     auto emit_clear_dump = [&](const char* metal_status) {
@@ -933,87 +971,90 @@ void D3DDeviceState::NotifyTextureCreated(uint32_t width, uint32_t height, uint3
 }
 
 void D3DDeviceState::Present() {
-    EmitBackbufferQuadIfNeeded();
-    ++present_count_;
-    if (dump_active_this_frame_) {
-        EmitFrameDumpLine("Present(frame=" + std::to_string(present_count_) + ")");
-    }
-    if (present_count_ == 1) {
-        emu_.Log(LogLevel::Info,
-                 "[D3D] First Present (" + std::to_string(vp_w_) + "x" + std::to_string(vp_h_) +
-                     ", DrawCalls=" + std::to_string(draw_calls_in_window_) +
-                     ", ActiveTextures=" + std::to_string(created_textures_) + ")");
-    } else if (present_count_ % 60 == 0) {
-        emu_.Log(LogLevel::Info,
-                 "[D3D][STATS] Present=" + std::to_string(present_count_) +
-                     " DrawCalls=" + std::to_string(draw_calls_in_window_) +
-                     " (total=" + std::to_string(total_draw_calls_) + ")" +
-                     " ActiveTextures=" + std::to_string(created_textures_));
-        draw_calls_in_window_ = 0;
-    }
-    if (frame_trace_active_ && !frame_trace_done_) {
-        frame_trace_done_ = true;
-        frame_trace_active_ = false;
-        emu_.Log(LogLevel::Info,
-                 "[D3D][TRACE] End first textured frame (Present=" + std::to_string(present_count_) +
-                     ", frameDrawCalls=" + std::to_string(frame_draw_calls_) + ")");
-    }
-    if (created_textures_ == 0 && untex_trace_lines_ > 0 && !untex_trace_done_) {
-        untex_trace_done_ = true;
-        emu_.Log(LogLevel::Info,
-                 "[D3D][UNTEX] End first untextured frame (Present=" + std::to_string(present_count_) +
-                     ", frameDrawCalls=" + std::to_string(frame_draw_calls_) + ")");
-    }
-    if (trace_3d_active_this_frame_ && trace_3d_frames_remaining_ > 0) {
-        --trace_3d_frames_remaining_;
-        emu_.Log(LogLevel::Info,
-                 "[D3D][TRACE] End 3D frame (Present=" + std::to_string(present_count_) +
-                     ", remaining=" + std::to_string(trace_3d_frames_remaining_) + ")");
-        trace_3d_active_this_frame_ = false;
-        trace_3d_matrices_logged_this_frame_ = false;
-    }
-    auto* rb = emu_.RenderBackend();
-    if (rb) {
-        rb->EndFrameAndPresent();
-    }
-    if (dump_active_this_frame_) {
-        RenderFrameStats stats = rb ? rb->GetLastFrameStats() : RenderFrameStats{};
-        char summary[512];
-        std::snprintf(summary, sizeof(summary),
-                      "=== FRAME CAPTURE END (reason=%s, Present=%llu, totalDraws=%llu, rhwDraws=%u, "
-                      "nonRhw3dDraws=%u, internalBackbufferDraws=%u, clearCalls=%u, "
-                      "metalClearOps=%u, metalDrawOps=%u, metalRenderPasses=%u, metalEncoders=%u, "
-                      "depthAttached=%d, drawable=%ux%u, activeTextures=%u) ===",
-                      dump_trigger_reason_.c_str(),
-                      static_cast<unsigned long long>(present_count_),
-                      static_cast<unsigned long long>(frame_draw_calls_),
-                      frame_rhw_draw_calls_, frame_3d_draw_calls_, frame_internal_bb_draws_,
-                      frame_clear_count_, stats.clear_op_count, stats.draw_op_count,
-                      stats.render_pass_count, stats.encoder_count,
-                      stats.depth_attached ? 1 : 0, stats.drawable_width, stats.drawable_height,
-                      created_textures_);
-        emu_.Log(LogLevel::Info, std::string("[D3D][DUMP] ") + summary);
-        std::string stub_summary = emu_.BuildDiagCategorySummary("D3D_STUB:");
-        if (stub_summary != "none") {
-            emu_.Log(LogLevel::Info, "[D3D][STUB] Cumulative D3D stub counts: " + stub_summary);
+    {
+        ScopedD3DTimer d3d_timer(emu_);
+        EmitBackbufferQuadIfNeeded();
+        ++present_count_;
+        if (dump_active_this_frame_) {
+            EmitFrameDumpLine("Present(frame=" + std::to_string(present_count_) + ")");
         }
-    }
-    frame_begun_ = false;
-    frame_draw_calls_ = 0;
-    frame_rhw_draw_calls_ = 0;
-    frame_3d_draw_calls_ = 0;
-    frame_internal_bb_draws_ = 0;
-    frame_clear_count_ = 0;
-    dump_seq_ = 0;
-    dump_active_this_frame_ = false;
-    dump_trigger_reason_.clear();
-    speculative_frame_lines_.clear();
-    if (emu_.ConsumeD3DFrameDumpRequest()) {
-        ActivateFrameDump("MANUAL");
-    } else if (auto_dump_tex20_armed_ && !auto_dump_tex20_done_) {
-        auto_dump_tex20_armed_ = false;
-        auto_dump_tex20_done_ = true;
-        ActivateFrameDump("AUTO_ACTIVE_TEXTURES_GE_20");
+        if (present_count_ == 1) {
+            emu_.Log(LogLevel::Info,
+                     "[D3D] First Present (" + std::to_string(vp_w_) + "x" + std::to_string(vp_h_) +
+                         ", DrawCalls=" + std::to_string(draw_calls_in_window_) +
+                         ", ActiveTextures=" + std::to_string(created_textures_) + ")");
+        } else if (present_count_ % 120 == 0) {
+            emu_.Log(LogLevel::Info,
+                     "[D3D][STATS] Present=" + std::to_string(present_count_) +
+                         " DrawCalls=" + std::to_string(draw_calls_in_window_) +
+                         " (total=" + std::to_string(total_draw_calls_) + ")" +
+                         " ActiveTextures=" + std::to_string(created_textures_));
+            draw_calls_in_window_ = 0;
+        }
+        if (frame_trace_active_ && !frame_trace_done_) {
+            frame_trace_done_ = true;
+            frame_trace_active_ = false;
+            emu_.Log(LogLevel::Info,
+                     "[D3D][TRACE] End first textured frame (Present=" + std::to_string(present_count_) +
+                         ", frameDrawCalls=" + std::to_string(frame_draw_calls_) + ")");
+        }
+        if (created_textures_ == 0 && untex_trace_lines_ > 0 && !untex_trace_done_) {
+            untex_trace_done_ = true;
+            emu_.Log(LogLevel::Info,
+                     "[D3D][UNTEX] End first untextured frame (Present=" + std::to_string(present_count_) +
+                         ", frameDrawCalls=" + std::to_string(frame_draw_calls_) + ")");
+        }
+        if (trace_3d_active_this_frame_ && trace_3d_frames_remaining_ > 0) {
+            --trace_3d_frames_remaining_;
+            emu_.Log(LogLevel::Info,
+                     "[D3D][TRACE] End 3D frame (Present=" + std::to_string(present_count_) +
+                         ", remaining=" + std::to_string(trace_3d_frames_remaining_) + ")");
+            trace_3d_active_this_frame_ = false;
+            trace_3d_matrices_logged_this_frame_ = false;
+        }
+        auto* rb = emu_.RenderBackend();
+        if (rb) {
+            rb->EndFrameAndPresent();
+        }
+        if (dump_active_this_frame_) {
+            RenderFrameStats stats = rb ? rb->GetLastFrameStats() : RenderFrameStats{};
+            char summary[512];
+            std::snprintf(summary, sizeof(summary),
+                          "=== FRAME CAPTURE END (reason=%s, Present=%llu, totalDraws=%llu, rhwDraws=%u, "
+                          "nonRhw3dDraws=%u, internalBackbufferDraws=%u, clearCalls=%u, "
+                          "metalClearOps=%u, metalDrawOps=%u, metalRenderPasses=%u, metalEncoders=%u, "
+                          "depthAttached=%d, drawable=%ux%u, activeTextures=%u) ===",
+                          dump_trigger_reason_.c_str(),
+                          static_cast<unsigned long long>(present_count_),
+                          static_cast<unsigned long long>(frame_draw_calls_),
+                          frame_rhw_draw_calls_, frame_3d_draw_calls_, frame_internal_bb_draws_,
+                          frame_clear_count_, stats.clear_op_count, stats.draw_op_count,
+                          stats.render_pass_count, stats.encoder_count,
+                          stats.depth_attached ? 1 : 0, stats.drawable_width, stats.drawable_height,
+                          created_textures_);
+            emu_.Log(LogLevel::Info, std::string("[D3D][DUMP] ") + summary);
+            std::string stub_summary = emu_.BuildDiagCategorySummary("D3D_STUB:");
+            if (stub_summary != "none") {
+                emu_.Log(LogLevel::Info, "[D3D][STUB] Cumulative D3D stub counts: " + stub_summary);
+            }
+        }
+        frame_begun_ = false;
+        frame_draw_calls_ = 0;
+        frame_rhw_draw_calls_ = 0;
+        frame_3d_draw_calls_ = 0;
+        frame_internal_bb_draws_ = 0;
+        frame_clear_count_ = 0;
+        dump_seq_ = 0;
+        dump_active_this_frame_ = false;
+        dump_trigger_reason_.clear();
+        speculative_frame_lines_.clear();
+        if (emu_.ConsumeD3DFrameDumpRequest()) {
+            ActivateFrameDump("MANUAL");
+        } else if (auto_dump_tex20_armed_ && !auto_dump_tex20_done_) {
+            auto_dump_tex20_armed_ = false;
+            auto_dump_tex20_done_ = true;
+            ActivateFrameDump("AUTO_ACTIVE_TEXTURES_GE_20");
+        }
     }
     PumpDirectSoundFrame(emu_, 735);  // ~44100Hz / 60fps
     emu_.AdvanceVirtualClockMs(16);
@@ -1086,7 +1127,6 @@ void D3DDeviceState::ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, 
                                    std::vector<MetalVertex>& out_verts, bool& out_is_rhw,
                                    bool& out_has_texcoord) const {
     out_verts.clear();
-    out_verts.reserve(count);
     uint32_t actual_stride = (stride != 0) ? stride : ComputeFvfStride(fvf);
     uint32_t eff_fvf = ResolveEffectiveFvf(fvf, actual_stride);
     uint32_t pos = eff_fvf & 0x00EU;
@@ -1094,50 +1134,75 @@ void D3DDeviceState::ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, 
     uint32_t tex_count = (eff_fvf & kD3dFvfTexCountMask) >> kD3dFvfTexCountShift;
     out_has_texcoord = (tex_count > 0);
     if (actual_stride == 0) actual_stride = 24;
+    if (count == 0) return;
 
     const auto& mem = emu_.Memory();
-    for (uint32_t i = 0; i < count; ++i) {
-        uint64_t base = addr + static_cast<uint64_t>(i) * actual_stride;
-        uint64_t off = 0;
-        MetalVertex v{};
-        if (out_is_rhw) {
-            v.pos[0] = ReadF32(mem, base + 0);
-            v.pos[1] = ReadF32(mem, base + 4);
-            v.pos[2] = ReadF32(mem, base + 8);
-            v.pos[3] = ReadF32(mem, base + 12);
-            off += 16;
-        } else if (pos == kD3dFvfXyz) {
-            v.pos[0] = ReadF32(mem, base + 0);
-            v.pos[1] = ReadF32(mem, base + 4);
-            v.pos[2] = ReadF32(mem, base + 8);
-            v.pos[3] = 1.0f;
-            off += 12;
-        } else if (pos != 0) {
-            v.pos[0] = ReadF32(mem, base + 0);
-            v.pos[1] = ReadF32(mem, base + 4);
-            v.pos[2] = ReadF32(mem, base + 8);
-            v.pos[3] = 1.0f;
-            off += 12 + ((pos - kD3dFvfXyzRhw) / 2) * 4;
+    const size_t total_bytes = static_cast<size_t>(count) * actual_stride;
+    const uint8_t* raw_ptr = mem.TranslateGuestPtr(addr, total_bytes);
+    if (!raw_ptr) {
+        scratch_vb_bytes_.resize(total_bytes);
+        if (!mem.ReadBytes(addr, scratch_vb_bytes_.data(), total_bytes)) {
+            std::memset(scratch_vb_bytes_.data(), 0, total_bytes);
         }
-        if (eff_fvf & kD3dFvfNormal) off += 12;
-        if (eff_fvf & kD3dFvfPsize) off += 4;
-        if (eff_fvf & kD3dFvfDiffuse) {
-            uint32_t argb = mem.ReadU32(base + off);
-            // D3DCOLOR is 0xAARRGGBB -> little-endian [B, G, R, A]
-            v.color[0] = static_cast<float>((argb >> 16) & 0xFFU) / 255.0f;  // R
-            v.color[1] = static_cast<float>((argb >> 8) & 0xFFU) / 255.0f;   // G
-            v.color[2] = static_cast<float>(argb & 0xFFU) / 255.0f;          // B
-            v.color[3] = static_cast<float>((argb >> 24) & 0xFFU) / 255.0f;  // A
-            off += 4;
+        raw_ptr = scratch_vb_bytes_.data();
+    }
+
+    auto load_f32 = [](const uint8_t* p) noexcept -> float {
+        float f = 0.0f;
+        std::memcpy(&f, p, sizeof(float));
+        return f;
+    };
+    auto load_u32 = [](const uint8_t* p) noexcept -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, p, sizeof(uint32_t));
+        return u;
+    };
+
+    out_verts.resize(count);
+    const bool has_normal = (eff_fvf & kD3dFvfNormal) != 0;
+    const bool has_psize = (eff_fvf & kD3dFvfPsize) != 0;
+    const bool has_diffuse = (eff_fvf & kD3dFvfDiffuse) != 0;
+    const bool has_specular = (eff_fvf & kD3dFvfSpecular) != 0;
+    const uint32_t pos_extra_skip = (pos != 0 && !out_is_rhw && pos != kD3dFvfXyz)
+                                        ? (12 + ((pos - kD3dFvfXyzRhw) / 2) * 4)
+                                        : 0;
+    const uint32_t pos_size = out_is_rhw ? 16 : ((pos == kD3dFvfXyz) ? 12 : pos_extra_skip);
+    const uint32_t diffuse_off = pos_size + (has_normal ? 12U : 0U) + (has_psize ? 4U : 0U);
+    const uint32_t uv_off = diffuse_off + (has_diffuse ? 4U : 0U) + (has_specular ? 4U : 0U);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* vp = raw_ptr + static_cast<size_t>(i) * actual_stride;
+        MetalVertex& v = out_verts[i];
+        if (out_is_rhw) {
+            v.pos[0] = load_f32(vp + 0);
+            v.pos[1] = load_f32(vp + 4);
+            v.pos[2] = load_f32(vp + 8);
+            v.pos[3] = load_f32(vp + 12);
+        } else if (pos != 0) {
+            v.pos[0] = load_f32(vp + 0);
+            v.pos[1] = load_f32(vp + 4);
+            v.pos[2] = load_f32(vp + 8);
+            v.pos[3] = 1.0f;
+        } else {
+            v.pos[0] = v.pos[1] = v.pos[2] = 0.0f;
+            v.pos[3] = 1.0f;
+        }
+        if (has_diffuse) {
+            uint32_t argb = load_u32(vp + diffuse_off);
+            constexpr float kInv255 = 1.0f / 255.0f;
+            v.color[0] = static_cast<float>((argb >> 16) & 0xFFU) * kInv255;
+            v.color[1] = static_cast<float>((argb >> 8) & 0xFFU) * kInv255;
+            v.color[2] = static_cast<float>(argb & 0xFFU) * kInv255;
+            v.color[3] = static_cast<float>((argb >> 24) & 0xFFU) * kInv255;
         } else {
             v.color[0] = v.color[1] = v.color[2] = v.color[3] = 1.0f;
         }
-        if (eff_fvf & kD3dFvfSpecular) off += 4;
         if (tex_count > 0) {
-            v.uv[0] = ReadF32(mem, base + off);
-            v.uv[1] = ReadF32(mem, base + off + 4);
+            v.uv[0] = load_f32(vp + uv_off);
+            v.uv[1] = load_f32(vp + uv_off + 4);
+        } else {
+            v.uv[0] = v.uv[1] = 0.0f;
         }
-        out_verts.push_back(v);
     }
 }
 
@@ -1307,6 +1372,7 @@ void D3DDeviceState::Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const c
 }
 
 void D3DDeviceState::DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count) {
+    ScopedD3DTimer d3d_timer(emu_);
     auto* rb = emu_.RenderBackend();
     const auto& s0 = streams_[0];
     if (!rb || !s0.vb || s0.vb->guest_buf == 0) {
@@ -1323,11 +1389,9 @@ void D3DDeviceState::DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, ui
     uint64_t addr = s0.vb->guest_buf + s0.offset_bytes + static_cast<uint64_t>(start_vertex) * stride;
 
     D3DDrawCommand cmd;
-    std::vector<MetalVertex> verts;
-    ParseVertices(fvf, addr, vcount, stride, verts, cmd.is_2d_rhw, cmd.has_texcoord);
-    ExpandTrianglesIfNeeded(prim_type, verts, {}, cmd);
+    ParseVertices(fvf, addr, vcount, stride, scratch_verts_, cmd.is_2d_rhw, cmd.has_texcoord);
+    ExpandTrianglesIfNeeded(prim_type, scratch_verts_, {}, cmd);
     PopulateCommonDrawState(cmd);
-    rb->SubmitDrawCommand(cmd);
     ++frame_draw_calls_;
     if (cmd.is_2d_rhw) ++frame_rhw_draw_calls_;
     else ++frame_3d_draw_calls_;
@@ -1346,21 +1410,25 @@ void D3DDeviceState::DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, ui
         std::string vb_desc = "bound(len=" + std::to_string(s0.vb->length) + ", startVtx=" +
                               std::to_string(start_vertex) + ", off=" + std::to_string(s0.offset_bytes) + ")";
         DumpDrawCall("DrawPrimitive", prim_type, prim_count, fvf, eff_fvf, stride,
-                     vb_desc, "none", verts, {}, cmd);
+                     vb_desc, "none", scratch_verts_, {}, cmd);
     }
 
-    std::string trace_msg = "DrawPrimitive(pt=" + std::to_string(prim_type) +
-                            ", count=" + std::to_string(prim_count) +
-                            ", fvf=0x" + ([&]() { char b[16]; std::snprintf(b, sizeof(b), "%X", fvf); return std::string(b); }()) +
-                            ", tex=" + std::to_string(cmd.texture) +
-                            ", blend=" + std::to_string(static_cast<int>(cmd.blend_mode)) + ")";
-    TraceFirstTexturedFrame(trace_msg);
-    TraceFirstUntexturedFrame(trace_msg);
-    Trace3DDrawStateIfNeeded(cmd, "DrawPrimitive", fvf, prim_count);
+    if ((created_textures_ > 0 && !frame_trace_done_) || (created_textures_ == 0 && !untex_trace_done_)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DrawPrimitive(pt=%u, count=%u, fvf=0x%X, tex=%u, blend=%d)",
+                      prim_type, prim_count, fvf, cmd.texture, static_cast<int>(cmd.blend_mode));
+        TraceFirstTexturedFrame(buf);
+        TraceFirstUntexturedFrame(buf);
+    }
+    if (!cmd.is_2d_rhw && trace_3d_frames_remaining_ > 0 && trace_3d_lines_ < 96) {
+        Trace3DDrawStateIfNeeded(cmd, "DrawPrimitive", fvf, prim_count);
+    }
+    rb->SubmitDrawCommand(std::move(cmd));
 }
 
 void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t /*min_idx*/,
                                           uint32_t num_verts, uint32_t start_idx, uint32_t prim_count) {
+    ScopedD3DTimer d3d_timer(emu_);
     auto* rb = emu_.RenderBackend();
     const auto& s0 = streams_[0];
     if (!rb || !s0.vb || !bound_ib_ || s0.vb->guest_buf == 0 || bound_ib_->guest_buf == 0) {
@@ -1376,25 +1444,44 @@ void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_verte
     uint32_t icount = ComputeVertexCount(prim_type, prim_count);
     size_t idx_sz = (bound_ib_->format == 102) ? 4 : 2;  // D3DFMT_INDEX32=102, INDEX16=101
 
-    std::vector<uint16_t> indices(icount);
+    scratch_indices_.resize(icount);
     uint32_t max_index = 0;
-    for (uint32_t i = 0; i < icount; ++i) {
-        uint64_t p = bound_ib_->guest_buf + static_cast<uint64_t>(start_idx + i) * idx_sz;
-        uint32_t v = (idx_sz == 4) ? emu_.Memory().ReadU32(p) : emu_.Memory().ReadU16(p);
-        indices[i] = static_cast<uint16_t>(v);
-        max_index = std::max(max_index, v & 0xFFFFU);
+    if (icount > 0) {
+        const size_t ib_bytes = static_cast<size_t>(icount) * idx_sz;
+        const uint64_t ib_addr = bound_ib_->guest_buf + static_cast<uint64_t>(start_idx) * idx_sz;
+        const uint8_t* ib_ptr = emu_.Memory().TranslateGuestPtr(ib_addr, ib_bytes);
+        if (!ib_ptr) {
+            scratch_ib_bytes_.resize(ib_bytes);
+            if (!emu_.Memory().ReadBytes(ib_addr, scratch_ib_bytes_.data(), ib_bytes)) {
+                std::memset(scratch_ib_bytes_.data(), 0, ib_bytes);
+            }
+            ib_ptr = scratch_ib_bytes_.data();
+        }
+        if (idx_sz == 4) {
+            for (uint32_t i = 0; i < icount; ++i) {
+                uint32_t v = 0;
+                std::memcpy(&v, ib_ptr + static_cast<size_t>(i) * 4, 4);
+                scratch_indices_[i] = static_cast<uint16_t>(v);
+                max_index = std::max(max_index, v & 0xFFFFU);
+            }
+        } else {
+            for (uint32_t i = 0; i < icount; ++i) {
+                uint16_t v = 0;
+                std::memcpy(&v, ib_ptr + static_cast<size_t>(i) * 2, 2);
+                scratch_indices_[i] = v;
+                max_index = std::max<uint32_t>(max_index, v);
+            }
+        }
     }
 
     uint32_t verts_to_read = std::max<uint32_t>(num_verts, max_index + 1);
     int64_t v_base = static_cast<int64_t>(s0.vb->guest_buf) + s0.offset_bytes +
                      static_cast<int64_t>(base_vertex_idx) * stride;
     D3DDrawCommand cmd;
-    std::vector<MetalVertex> verts;
     ParseVertices(fvf, static_cast<uint64_t>(std::max<int64_t>(0, v_base)), verts_to_read, stride,
-                  verts, cmd.is_2d_rhw, cmd.has_texcoord);
-    ExpandTrianglesIfNeeded(prim_type, verts, indices, cmd);
+                  scratch_verts_, cmd.is_2d_rhw, cmd.has_texcoord);
+    ExpandTrianglesIfNeeded(prim_type, scratch_verts_, scratch_indices_, cmd);
     PopulateCommonDrawState(cmd);
-    rb->SubmitDrawCommand(cmd);
     ++frame_draw_calls_;
     if (cmd.is_2d_rhw) ++frame_rhw_draw_calls_;
     else ++frame_3d_draw_calls_;
@@ -1415,21 +1502,25 @@ void D3DDeviceState::DrawIndexedPrimitive(uint32_t prim_type, int32_t base_verte
         std::string ib_desc = "bound(len=" + std::to_string(bound_ib_->length) + ", startIdx=" +
                               std::to_string(start_idx) + ", fmt=" + std::to_string(bound_ib_->format) + ")";
         DumpDrawCall("DrawIndexedPrimitive", prim_type, prim_count, fvf, eff_fvf, stride,
-                     vb_desc, ib_desc, verts, indices, cmd);
+                     vb_desc, ib_desc, scratch_verts_, scratch_indices_, cmd);
     }
 
-    std::string trace_msg = "DrawIndexedPrimitive(pt=" + std::to_string(prim_type) +
-                            ", count=" + std::to_string(prim_count) +
-                            ", fvf=0x" + ([&]() { char b[16]; std::snprintf(b, sizeof(b), "%X", fvf); return std::string(b); }()) +
-                            ", tex=" + std::to_string(cmd.texture) +
-                            ", blend=" + std::to_string(static_cast<int>(cmd.blend_mode)) + ")";
-    TraceFirstTexturedFrame(trace_msg);
-    TraceFirstUntexturedFrame(trace_msg);
-    Trace3DDrawStateIfNeeded(cmd, "DrawIndexedPrimitive", fvf, prim_count);
+    if ((created_textures_ > 0 && !frame_trace_done_) || (created_textures_ == 0 && !untex_trace_done_)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DrawIndexedPrimitive(pt=%u, count=%u, fvf=0x%X, tex=%u, blend=%d)",
+                      prim_type, prim_count, fvf, cmd.texture, static_cast<int>(cmd.blend_mode));
+        TraceFirstTexturedFrame(buf);
+        TraceFirstUntexturedFrame(buf);
+    }
+    if (!cmd.is_2d_rhw && trace_3d_frames_remaining_ > 0 && trace_3d_lines_ < 96) {
+        Trace3DDrawStateIfNeeded(cmd, "DrawIndexedPrimitive", fvf, prim_count);
+    }
+    rb->SubmitDrawCommand(std::move(cmd));
 }
 
 void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
                                      uint64_t vertex_data_ptr, uint32_t stride) {
+    ScopedD3DTimer d3d_timer(emu_);
     auto* rb = emu_.RenderBackend();
     if (!rb || vertex_data_ptr == 0) {
         LogD3DStub("D3DDevice::DrawPrimitiveUP(SKIPPED)", !rb ? "noBackend" : "nullVertexPtr");
@@ -1441,11 +1532,9 @@ void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
     uint32_t eff_fvf = ResolveEffectiveFvf(current_fvf_, eff_stride);
     uint32_t vcount = ComputeVertexCount(prim_type, prim_count);
     D3DDrawCommand cmd;
-    std::vector<MetalVertex> verts;
-    ParseVertices(current_fvf_, vertex_data_ptr, vcount, stride, verts, cmd.is_2d_rhw, cmd.has_texcoord);
-    ExpandTrianglesIfNeeded(prim_type, verts, {}, cmd);
+    ParseVertices(current_fvf_, vertex_data_ptr, vcount, stride, scratch_verts_, cmd.is_2d_rhw, cmd.has_texcoord);
+    ExpandTrianglesIfNeeded(prim_type, scratch_verts_, {}, cmd);
     PopulateCommonDrawState(cmd);
-    rb->SubmitDrawCommand(cmd);
     ++frame_draw_calls_;
     if (cmd.is_2d_rhw) ++frame_rhw_draw_calls_;
     else ++frame_3d_draw_calls_;
@@ -1462,31 +1551,33 @@ void D3DDeviceState::DrawPrimitiveUP(uint32_t prim_type, uint32_t prim_count,
     }
     if (IsDumpRecordingOrBuffering()) {
         DumpDrawCall("DrawPrimitiveUP", prim_type, prim_count, current_fvf_, eff_fvf, eff_stride,
-                     "UP(user_ptr)", "none", verts, {}, cmd);
+                     "UP(user_ptr)", "none", scratch_verts_, {}, cmd);
     }
 
-    std::string v0_desc;
-    if (!cmd.vertices.empty()) {
-        char vb[96];
-        std::snprintf(vb, sizeof(vb), " v0=(%.1f,%.1f,uv=%.2f,%.2f,a=%.2f)",
-                      cmd.vertices[0].pos[0], cmd.vertices[0].pos[1],
-                      cmd.vertices[0].uv[0], cmd.vertices[0].uv[1],
-                      cmd.vertices[0].color[3]);
-        v0_desc = vb;
+    if ((created_textures_ > 0 && !frame_trace_done_) || (created_textures_ == 0 && !untex_trace_done_)) {
+        char vb[96] = {};
+        if (!cmd.vertices.empty()) {
+            std::snprintf(vb, sizeof(vb), " v0=(%.1f,%.1f,uv=%.2f,%.2f,a=%.2f)",
+                          cmd.vertices[0].pos[0], cmd.vertices[0].pos[1],
+                          cmd.vertices[0].uv[0], cmd.vertices[0].uv[1],
+                          cmd.vertices[0].color[3]);
+        }
+        char buf[224];
+        std::snprintf(buf, sizeof(buf), "DrawPrimitiveUP(pt=%u, count=%u, fvf=0x%X, tex=%u, blend=%d)%s",
+                      prim_type, prim_count, current_fvf_, cmd.texture, static_cast<int>(cmd.blend_mode), vb);
+        TraceFirstTexturedFrame(buf);
+        TraceFirstUntexturedFrame(buf);
     }
-    std::string trace_msg = "DrawPrimitiveUP(pt=" + std::to_string(prim_type) +
-                            ", count=" + std::to_string(prim_count) +
-                            ", fvf=0x" + ([&]() { char b[16]; std::snprintf(b, sizeof(b), "%X", current_fvf_); return std::string(b); }()) +
-                            ", tex=" + std::to_string(cmd.texture) +
-                            ", blend=" + std::to_string(static_cast<int>(cmd.blend_mode)) + ")" + v0_desc;
-    TraceFirstTexturedFrame(trace_msg);
-    TraceFirstUntexturedFrame(trace_msg);
-    Trace3DDrawStateIfNeeded(cmd, "DrawPrimitiveUP", current_fvf_, prim_count);
+    if (!cmd.is_2d_rhw && trace_3d_frames_remaining_ > 0 && trace_3d_lines_ < 96) {
+        Trace3DDrawStateIfNeeded(cmd, "DrawPrimitiveUP", current_fvf_, prim_count);
+    }
+    rb->SubmitDrawCommand(std::move(cmd));
 }
 
 void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_idx*/, uint32_t num_verts,
                                             uint32_t prim_count, uint64_t index_data_ptr, uint32_t index_fmt,
                                             uint64_t vertex_data_ptr, uint32_t stride) {
+    ScopedD3DTimer d3d_timer(emu_);
     auto* rb = emu_.RenderBackend();
     if (!rb || !vertex_data_ptr || !index_data_ptr) {
         LogD3DStub("D3DDevice::DrawIndexedPrimitiveUP(SKIPPED)",
@@ -1499,22 +1590,40 @@ void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_i
     uint32_t eff_fvf = ResolveEffectiveFvf(current_fvf_, eff_stride);
     uint32_t icount = ComputeVertexCount(prim_type, prim_count);
     size_t idx_sz = (index_fmt == 102) ? 4 : 2;
-    std::vector<uint16_t> indices(icount);
+    scratch_indices_.resize(icount);
     uint32_t max_index = 0;
-    for (uint32_t i = 0; i < icount; ++i) {
-        uint64_t p = index_data_ptr + static_cast<uint64_t>(i) * idx_sz;
-        uint32_t v = (idx_sz == 4) ? emu_.Memory().ReadU32(p) : emu_.Memory().ReadU16(p);
-        indices[i] = static_cast<uint16_t>(v);
-        max_index = std::max(max_index, v & 0xFFFFU);
+    if (icount > 0) {
+        const size_t ib_bytes = static_cast<size_t>(icount) * idx_sz;
+        const uint8_t* ib_ptr = emu_.Memory().TranslateGuestPtr(index_data_ptr, ib_bytes);
+        if (!ib_ptr) {
+            scratch_ib_bytes_.resize(ib_bytes);
+            if (!emu_.Memory().ReadBytes(index_data_ptr, scratch_ib_bytes_.data(), ib_bytes)) {
+                std::memset(scratch_ib_bytes_.data(), 0, ib_bytes);
+            }
+            ib_ptr = scratch_ib_bytes_.data();
+        }
+        if (idx_sz == 4) {
+            for (uint32_t i = 0; i < icount; ++i) {
+                uint32_t v = 0;
+                std::memcpy(&v, ib_ptr + static_cast<size_t>(i) * 4, 4);
+                scratch_indices_[i] = static_cast<uint16_t>(v);
+                max_index = std::max(max_index, v & 0xFFFFU);
+            }
+        } else {
+            for (uint32_t i = 0; i < icount; ++i) {
+                uint16_t v = 0;
+                std::memcpy(&v, ib_ptr + static_cast<size_t>(i) * 2, 2);
+                scratch_indices_[i] = v;
+                max_index = std::max<uint32_t>(max_index, v);
+            }
+        }
     }
 
     uint32_t verts_to_read = std::max<uint32_t>(num_verts, max_index + 1);
     D3DDrawCommand cmd;
-    std::vector<MetalVertex> verts;
-    ParseVertices(current_fvf_, vertex_data_ptr, verts_to_read, stride, verts, cmd.is_2d_rhw, cmd.has_texcoord);
-    ExpandTrianglesIfNeeded(prim_type, verts, indices, cmd);
+    ParseVertices(current_fvf_, vertex_data_ptr, verts_to_read, stride, scratch_verts_, cmd.is_2d_rhw, cmd.has_texcoord);
+    ExpandTrianglesIfNeeded(prim_type, scratch_verts_, scratch_indices_, cmd);
     PopulateCommonDrawState(cmd);
-    rb->SubmitDrawCommand(cmd);
     ++frame_draw_calls_;
     if (cmd.is_2d_rhw) ++frame_rhw_draw_calls_;
     else ++frame_3d_draw_calls_;
@@ -1533,17 +1642,20 @@ void D3DDeviceState::DrawIndexedPrimitiveUP(uint32_t prim_type, uint32_t /*min_i
         std::string ib_desc = "UP(user_idx_ptr, fmt=" + std::to_string(index_fmt) +
                               ", numVerts=" + std::to_string(num_verts) + ")";
         DumpDrawCall("DrawIndexedPrimitiveUP", prim_type, prim_count, current_fvf_, eff_fvf, eff_stride,
-                     "UP(user_ptr)", ib_desc, verts, indices, cmd);
+                     "UP(user_ptr)", ib_desc, scratch_verts_, scratch_indices_, cmd);
     }
 
-    std::string trace_msg = "DrawIndexedPrimitiveUP(pt=" + std::to_string(prim_type) +
-                            ", count=" + std::to_string(prim_count) +
-                            ", fvf=0x" + ([&]() { char b[16]; std::snprintf(b, sizeof(b), "%X", current_fvf_); return std::string(b); }()) +
-                            ", tex=" + std::to_string(cmd.texture) +
-                            ", blend=" + std::to_string(static_cast<int>(cmd.blend_mode)) + ")";
-    TraceFirstTexturedFrame(trace_msg);
-    TraceFirstUntexturedFrame(trace_msg);
-    Trace3DDrawStateIfNeeded(cmd, "DrawIndexedPrimitiveUP", current_fvf_, prim_count);
+    if ((created_textures_ > 0 && !frame_trace_done_) || (created_textures_ == 0 && !untex_trace_done_)) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "DrawIndexedPrimitiveUP(pt=%u, count=%u, fvf=0x%X, tex=%u, blend=%d)",
+                      prim_type, prim_count, current_fvf_, cmd.texture, static_cast<int>(cmd.blend_mode));
+        TraceFirstTexturedFrame(buf);
+        TraceFirstUntexturedFrame(buf);
+    }
+    if (!cmd.is_2d_rhw && trace_3d_frames_remaining_ > 0 && trace_3d_lines_ < 96) {
+        Trace3DDrawStateIfNeeded(cmd, "DrawIndexedPrimitiveUP", current_fvf_, prim_count);
+    }
+    rb->SubmitDrawCommand(std::move(cmd));
 }
 
 uint32_t D3DDeviceState::BytesPerPixel(uint32_t d3dfmt) {

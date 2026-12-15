@@ -221,7 +221,8 @@ void AetherWinExceptionHandler(NSException *exception) {
                             msg.rfind("[D3D]", 0) == 0 ||
                             msg.rfind("[D3D8]", 0) == 0 ||
                             msg.rfind("[D3D9]", 0) == 0 ||
-                            msg.rfind("[AUDIO]", 0) == 0;
+                            msg.rfind("[AUDIO]", 0) == 0 ||
+                            msg.rfind("[PERF]", 0) == 0;
             if (is_d3d_dump) {
                 sync_now = (msg.find("=== FRAME CAPTURE") != std::string::npos) ||
                            (msg.find("Manual 1-frame capture") != std::string::npos);
@@ -306,18 +307,22 @@ void AetherWinExceptionHandler(NSException *exception) {
     _paused.store(false);
     _emuThread = std::thread([self]() {
         using clock = std::chrono::steady_clock;
+        constexpr auto kTargetFrame = std::chrono::microseconds(16667);
         auto fps_window_start = clock::now();
+        auto next_deadline = fps_window_start;
         int frame_counter = 0;
-        const auto target_frame = std::chrono::microseconds(16667);
 
         while (_running.load() && !_emu->HasExited() && !_emu->HasFaulted()) {
             if (_paused.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                next_deadline = clock::now();
+                fps_window_start = next_deadline;
+                frame_counter = 0;
                 continue;
             }
-            auto t0 = clock::now();
             _emu->RunFrame();
             ++frame_counter;
+            next_deadline += kTargetFrame;
             auto now = clock::now();
             auto win_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_window_start).count();
             if (win_ms >= 500) {
@@ -325,9 +330,10 @@ void AetherWinExceptionHandler(NSException *exception) {
                 frame_counter = 0;
                 fps_window_start = now;
             }
-            auto elapsed = now - t0;
-            if (elapsed < target_frame) {
-                std::this_thread::sleep_for(target_frame - elapsed);
+            if (now < next_deadline) {
+                std::this_thread::sleep_until(next_deadline);
+            } else if (now - next_deadline > std::chrono::milliseconds(34)) {
+                next_deadline = now;
             }
         }
         if (_emu->HasExited() && self.onProcessExited) {

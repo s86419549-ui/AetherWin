@@ -98,9 +98,14 @@ void WriteSurface8Desc(MemoryManager& mem, uint64_t p, uint32_t fmt, uint32_t pi
 void UploadTextureFromBuffer(Emulator& emu, const std::shared_ptr<D3DTextureImpl>& tex) {
     if (!tex || !tex->guest_lock_buf || !tex->backend_handle) return;
     size_t raw_sz = static_cast<size_t>(tex->pitch) * tex->height;
-    std::vector<uint8_t> raw(raw_sz);
-    emu.Memory().ReadBytes(tex->guest_lock_buf, raw.data(), raw_sz);
-    D3DDeviceState::ConvertTextureToRgba8888(tex->format, raw.data(), tex->pitch, tex->width, tex->height, tex->rgba_cache);
+    const uint8_t* ptr = emu.Memory().TranslateGuestPtr(tex->guest_lock_buf, raw_sz);
+    std::vector<uint8_t> fallback;
+    if (!ptr) {
+        fallback.resize(raw_sz);
+        emu.Memory().ReadBytes(tex->guest_lock_buf, fallback.data(), raw_sz);
+        ptr = fallback.data();
+    }
+    D3DDeviceState::ConvertTextureToRgba8888(tex->format, ptr, tex->pitch, tex->width, tex->height, tex->rgba_cache);
     ++tex->unlock_rect_count;
     if (auto* rb = emu.RenderBackend()) {
         rb->UpdateTexture(tex->backend_handle, tex->rgba_cache.data(), tex->width, tex->height);
@@ -184,12 +189,14 @@ uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
         auto s = GetComStore(ctx.GetEmulator())->GetImpl<D3DSurfaceImpl>(ctx.Arg(0));
         uint64_t pLocked = ctx.Arg(1);
         uint64_t pRect = ctx.Arg(2);
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(3));
         if (!s || !pLocked) return 0x80070057ULL;
         uint32_t pitch = 0;
         uint64_t buf = 0;
         uint32_t fmt = s->format;
         if (s->parent_tex) {
             auto t = s->parent_tex;
+            t->last_lock_readonly = (flags & 0x10U) != 0;
             ++t->lock_rect_count;
             if (!t->guest_lock_buf) {
                 t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
@@ -220,7 +227,10 @@ uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
         auto s = GetComStore(ctx.GetEmulator())->GetImpl<D3DSurfaceImpl>(ctx.Arg(0));
         if (!s) return 0;
         if (s->parent_tex) {
-            UploadTextureFromBuffer(ctx.GetEmulator(), s->parent_tex);
+            if (!s->parent_tex->last_lock_readonly) {
+                UploadTextureFromBuffer(ctx.GetEmulator(), s->parent_tex);
+            }
+            s->parent_tex->last_lock_readonly = false;
         } else if (s->is_backbuffer && s->guest_lock_buf) {
             if (auto dev = s->owner_device.lock()) {
                 uint32_t pitch = s->pitch ? s->pitch : s->width * D3DDeviceState::BytesPerPixel(s->format);
@@ -301,7 +311,9 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         uint64_t pLocked = ctx.Arg(2);
         uint64_t pRect = ctx.Arg(3);
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(4));
         if (!t || !pLocked) return 0x80070057ULL;
+        t->last_lock_readonly = (flags & 0x10U) != 0;
         ++t->lock_rect_count;
         if (!t->guest_lock_buf) {
             t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
@@ -318,7 +330,12 @@ uint64_t CreateTexture8Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
     m[17] = {"UnlockRect", 2, [](HleContext& ctx) -> uint64_t {
         if (static_cast<uint32_t>(ctx.Arg(1)) > 0) return 0x8876086CULL;
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
-        UploadTextureFromBuffer(ctx.GetEmulator(), t);
+        if (t && !t->last_lock_readonly) {
+            UploadTextureFromBuffer(ctx.GetEmulator(), t);
+        }
+        if (t) {
+            t->last_lock_readonly = false;
+        }
         return 0;
     }};
     m[18] = {"AddDirtyRect", 2, [](HleContext&) -> uint64_t { return 0; }};

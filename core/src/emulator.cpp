@@ -36,7 +36,9 @@ Emulator::Emulator() {
 }
 
 Emulator::~Emulator() {
+    Stop();
     cpu_.Shutdown();
+    memory_.Reset();
 }
 
 void Emulator::SetBackends(IRenderBackend* render, IAudioBackend* audio, IInputBackend* input) {
@@ -85,6 +87,9 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     last_error_ = 0;
     handles_.Clear();
     state_objects_.clear();
+    com_store_cache_.reset();
+    perf_reporter_.Reset();
+    frame_d3d_us_ = 0;
     diag_counts_.clear();
     diag_summary_emitted_ = false;
     exit_dump_emitted_ = false;
@@ -238,8 +243,10 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
     if (exited_ || faulted_) {
         return false;
     }
+    const auto frame_t0 = std::chrono::steady_clock::now();
     running_ = true;
     frame_boundary_hit_ = false;
+    frame_d3d_us_ = 0;
     uint64_t sentinel = GetReturnSentinel();
 
     for (uint32_t step = 0; step < max_hle_steps_per_frame && running_ && !exited_ && !faulted_ && !frame_boundary_hit_; ++step) {
@@ -280,6 +287,36 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
     }
     if (!exited_ && !faulted_ && !d3d_device_active_) {
         StepCooperativeTasks();
+    }
+    if (frame_boundary_hit_ && !faulted_) {
+        const auto frame_t1 = std::chrono::steady_clock::now();
+        const uint64_t total_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(frame_t1 - frame_t0).count());
+        const uint64_t d3d_us = frame_d3d_us_;
+        const uint64_t cpu_us = (total_us > d3d_us) ? (total_us - d3d_us) : 0;
+        RenderFrameStats rstats{};
+        if (render_backend_) {
+            rstats = render_backend_->GetLastFrameStats();
+        }
+        PerfFrameSample sample;
+        sample.frame_us = std::max<uint64_t>(1, total_us);
+        sample.cpu_emu_us = cpu_us;
+        sample.d3d_us = d3d_us;
+        sample.metal_encode_us = rstats.metal_encode_us;
+        sample.present_wait_us = rstats.present_wait_us;
+        sample.draws = rstats.draw_op_count;
+        sample.pre_batch_draws = rstats.pre_batch_draw_count;
+        sample.verts = rstats.vertex_count;
+        sample.pso_switches = rstats.pso_switch_count;
+        sample.buf_allocs = rstats.buf_alloc_count;
+        sample.hle_calls = cpu_.ConsumeHleCallCount();
+        sample.uc_reads = memory_.ConsumeUcReadCount();
+        sample.direct_reads = memory_.ConsumeDirectReadCount();
+        perf_reporter_.RecordFrame(sample);
+        std::string perf_line;
+        if (perf_reporter_.MaybeEmit(config_.deterministic_clock, perf_line)) {
+            Log(LogLevel::Info, perf_line);
+        }
     }
     return !faulted_;
 }

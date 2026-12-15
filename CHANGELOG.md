@@ -2,6 +2,29 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.6] - 2026-12-15
+
+### Changed / Performance
+- **Metal レンダリング / D3D8 変換パイプライン高速化**:
+  - `MetalRenderBackend` に 3 重バッファリング（`dispatch_semaphore_t(3)` + `addCompletedHandler`）および事前確保済み 4 MiB/スロットの動的リングバンプアロケータ（`RingBumpAllocator`）を導入し、定常描画時のフレームあたり `MTLBuffer` 新規確保（`bufAllocs`）をゼロ化。
+  - `FrameOps` ダブルバッファリング＋ポインタ/容量リサイクルにより毎フレームの `D3DDrawCommand` ディープコピーを排除。
+  - `CanBatchDrawCommands` / `TryAppendBatchedDraw` により、同一ステート・テクスチャで連続する互換 `TriangleList` 描画を自動バッチング。
+  - PSO / DepthStencil / Sampler / Cull / Viewport / Scissor / Texture のエンコーダ側ダーティチェックで冗長な Metal ステート設定呼び出しをスキップ。
+  - `MTKView` の `framebufferOnly = YES` 有効化および `contentScaleFactor` 上限 `2.0` 制限により過大な Retina フィルレート負荷を削減。
+- **Unicorn JIT / HLE ホットパス最適化**:
+  - `MemoryManager` を `uc_mem_map_ptr`（16KB アラインホストメモリ）＋ 2 スロット MRU キャッシュで高速化し、`TranslateGuestPtr` / `TranslateGuestPtrWritable`（実行ページへの書き込みは TB 無効化維持のため除外）による直接ホストメモリアクセスへ移行。
+  - `D3DDeviceState::ParseVertices` / `DrawIndexedPrimitive*` を全頂点・インデックス一括読み出し＋再利用スクラッチバッファ化し、`render_states_`（256 要素）および `tss_states_`（8×36 要素）をフラット配列化、トレース文字列フォーマットを初回フレーム限定ガード。`D3DLOCK_READONLY`（`0x10`）時の `UnlockRect` 不要アップロードをスキップ。
+  - `CpuEngine` の直近 64 件 HLE 履歴をアロケーションゼロの POD リングバッファ（`HleCallRecord`）＋ `std::deque<StubEntry>` ポインタ安定保持へ刷新。`Emulator` に `ComObjectStore` ポインタキャッシュを追加し、`dinput8` ジョイスティック状態書き込みを 80B 一括化。
+  - 実時間モード時のメインスレッド `Sleep` に上限付き実スリープ/yield（`1ms -> 500us`）を入れ 100% ビジースピンとサーマルスロットリングを解消（テスト向け `deterministic_clock` 時は待機ゼロを維持）。`AetherWinRunner` のフレームループをドリフトなし 16667us デッドラインペーシングへ改善。
+- **DirectSound8 ロック競合解消**:
+  - `SoundBufferImpl` に `std::atomic` な `cached_play_bytes` / `cached_write_bytes` を導入し、`GetCurrentPosition` を完全ロックフリー化（ミキサー更新と同期）。`Unlock` の都度 `std::vector` 確保を廃止。
+
+### Added
+- **軽量フレームプロファイラ `[PERF]`**:
+  - `PerfReporter`（120 フレームまたは 2.0 秒ごとに 1 行出力）を実装し、`fps`, `frameMs` (`cpuEmu`, `d3d`, `metalEncode`, `presentWait`), `draws`, `verts`, `psoSwitches`, `bufAllocs`, `hleCalls`, `ucReads` を出力。`LogViewerView` での強調表示と同期フラッシュに対応。
+- **テスト追加**:
+  - `tests/fixtures/perf_opt_test.c` および `aetherwin_perf_opt` スイートを追加（`RingBumpAllocator`・連続描画バッチング＆PSO/Samplerキー・`MemoryManager::TranslateGuestPtr`・125 フレーム実行での `[PERF]` 出力およびゼロアロケーション HLE 履歴ダンプを検証、`ctest` **12/12 PASS**）。
+
 ## [v0.4.5] - 2026-12-15
 
 ### Fixed

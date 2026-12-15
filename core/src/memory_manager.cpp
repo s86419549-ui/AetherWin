@@ -3,9 +3,52 @@
 #include <unicorn/unicorn.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 
+#ifdef _WIN32
+#include <malloc.h>
+#endif
+
 namespace aetherwin {
+
+namespace {
+
+constexpr size_t kHostBlockAlignment = 16384;
+
+}  // namespace
+
+AlignedHostBlock::AlignedHostBlock(size_t sz) {
+    if (sz == 0) return;
+#ifdef _WIN32
+    data = static_cast<uint8_t*>(_aligned_malloc(sz, kHostBlockAlignment));
+#else
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, kHostBlockAlignment, sz) == 0) {
+        data = static_cast<uint8_t*>(ptr);
+    }
+#endif
+    if (data) {
+        size = sz;
+        std::memset(data, 0, sz);
+    }
+}
+
+AlignedHostBlock::~AlignedHostBlock() {
+    if (data) {
+#ifdef _WIN32
+        _aligned_free(data);
+#else
+        std::free(data);
+#endif
+        data = nullptr;
+        size = 0;
+    }
+}
+
+MemoryManager::~MemoryManager() {
+    Reset();
+}
 
 void MemoryManager::Initialize(uc_engine* uc, Arch arch) {
     Reset();
@@ -29,16 +72,84 @@ void MemoryManager::Initialize(uc_engine* uc, Arch arch) {
 }
 
 void MemoryManager::Reset() {
+    InvalidateCache();
     uc_ = nullptr;
     regions_.clear();
     virtual_blocks_.clear();
     heap_blocks_.clear();
+    uc_read_count_ = 0;
+    direct_read_count_ = 0;
     next_virtual_cursor_ = 0;
     heap_bump_cursor_ = 0;
     heap_mapped_end_ = 0;
     heap_limit_ = 0;
     com_cursor_ = 0;
     com_end_ = 0;
+}
+
+void MemoryManager::InvalidateCache() const noexcept {
+    cache_[0] = RegionCacheSlot{};
+    cache_[1] = RegionCacheSlot{};
+    cache_next_ = 0;
+}
+
+bool MemoryManager::FindMappedRegionForRange(uint64_t addr, size_t size, RegionCacheSlot& out_slot) const {
+    if (!uc_ || size == 0 || addr + size < addr) {
+        return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const auto& c = cache_[i];
+        if (c.host_ptr && addr >= c.base && addr < c.end && size <= (c.end - addr)) {
+            out_slot = c;
+            return true;
+        }
+    }
+
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) {
+        return false;
+    }
+    --it;
+    const uint64_t reg_base = it->first;
+    const uint64_t reg_end = reg_base + it->second.size;
+    if (addr >= reg_end || size > (reg_end - addr)) {
+        return false;
+    }
+    if (!it->second.host_block || !it->second.host_block->data) {
+        return false;
+    }
+
+    RegionCacheSlot slot;
+    slot.base = reg_base;
+    slot.end = reg_end;
+    slot.perms = it->second.perms;
+    slot.host_ptr = it->second.host_block->data + it->second.host_offset;
+    cache_[cache_next_] = slot;
+    cache_next_ ^= 1U;
+    out_slot = slot;
+    return true;
+}
+
+const uint8_t* MemoryManager::TranslateGuestPtr(uint64_t addr, size_t size) const {
+    RegionCacheSlot slot;
+    if (!FindMappedRegionForRange(addr, size, slot)) {
+        return nullptr;
+    }
+    return slot.host_ptr + (addr - slot.base);
+}
+
+uint8_t* MemoryManager::TranslateGuestPtrWritable(uint64_t addr, size_t size, bool allow_exec) {
+    RegionCacheSlot slot;
+    if (!FindMappedRegionForRange(addr, size, slot)) {
+        return nullptr;
+    }
+    if ((slot.perms & UC_PROT_WRITE) == 0) {
+        return nullptr;
+    }
+    if (!allow_exec && (slot.perms & UC_PROT_EXEC) != 0) {
+        return nullptr;
+    }
+    return slot.host_ptr + (addr - slot.base);
 }
 
 bool MemoryManager::Map(uint64_t addr, uint64_t size, uint32_t perms) {
@@ -54,11 +165,11 @@ bool MemoryManager::EnsureMappedRange(uint64_t start, uint64_t size, uint32_t pe
     if (!uc_ || size == 0) {
         return false;
     }
+    InvalidateCache();
     uint64_t cur = start;
     uint64_t end = start + size;
 
     while (cur < end) {
-        // Find first region overlapping or after cur
         auto it = regions_.lower_bound(cur);
         if (it != regions_.begin()) {
             auto prev = std::prev(it);
@@ -68,7 +179,6 @@ bool MemoryManager::EnsureMappedRange(uint64_t start, uint64_t size, uint32_t pe
         }
 
         if (it != regions_.end() && it->first <= cur && (it->first + it->second.size) > cur) {
-            // Already mapped here; advance to end of existing region
             uint64_t reg_end = it->first + it->second.size;
             uint64_t overlap_end = std::min(end, reg_end);
             uint32_t merged_perms = it->second.perms | perms;
@@ -86,11 +196,18 @@ bool MemoryManager::EnsureMappedRange(uint64_t start, uint64_t size, uint32_t pe
         }
         uint64_t gap_size = gap_end - cur;
         if (gap_size > 0) {
-            uc_err err = uc_mem_map(uc_, cur, static_cast<size_t>(gap_size), perms);
+            auto block = std::make_shared<AlignedHostBlock>(static_cast<size_t>(gap_size));
+            uc_err err = UC_ERR_OK;
+            if (block->data) {
+                err = uc_mem_map_ptr(uc_, cur, static_cast<size_t>(gap_size), perms, block->data);
+            } else {
+                block.reset();
+                err = uc_mem_map(uc_, cur, static_cast<size_t>(gap_size), perms);
+            }
             if (err != UC_ERR_OK) {
                 return false;
             }
-            regions_[cur] = MemRegion{cur, gap_size, perms};
+            regions_[cur] = MemRegion{cur, gap_size, perms, std::move(block), 0};
             cur = gap_end;
         }
     }
@@ -101,6 +218,7 @@ bool MemoryManager::Unmap(uint64_t addr, uint64_t size) {
     if (!uc_ || size == 0) {
         return false;
     }
+    InvalidateCache();
     uint64_t start = AlignDown(addr, kPageSize);
     uint64_t end = AlignUp(addr + size, kPageSize);
     if (uc_mem_unmap(uc_, start, static_cast<size_t>(end - start)) != UC_ERR_OK) {
@@ -114,13 +232,14 @@ bool MemoryManager::Unmap(uint64_t addr, uint64_t size) {
             ++it;
             continue;
         }
-        uint32_t perms = it->second.perms;
+        MemRegion orig = std::move(it->second);
         it = regions_.erase(it);
         if (r_start < start) {
-            regions_[r_start] = MemRegion{r_start, start - r_start, perms};
+            regions_[r_start] = MemRegion{r_start, start - r_start, orig.perms, orig.host_block, orig.host_offset};
         }
         if (r_end > end) {
-            regions_[end] = MemRegion{end, r_end - end, perms};
+            size_t right_off = orig.host_offset + static_cast<size_t>(end - r_start);
+            regions_[end] = MemRegion{end, r_end - end, orig.perms, orig.host_block, right_off};
         }
     }
     return true;
@@ -130,9 +249,41 @@ bool MemoryManager::Protect(uint64_t addr, uint64_t size, uint32_t perms) {
     if (!uc_ || size == 0) {
         return false;
     }
+    InvalidateCache();
     uint64_t start = AlignDown(addr, kPageSize);
     uint64_t end = AlignUp(addr + size, kPageSize);
-    return uc_mem_protect(uc_, start, static_cast<size_t>(end - start), perms) == UC_ERR_OK;
+    if (uc_mem_protect(uc_, start, static_cast<size_t>(end - start), perms) != UC_ERR_OK) {
+        return false;
+    }
+
+    auto it = regions_.begin();
+    while (it != regions_.end()) {
+        uint64_t r_start = it->first;
+        uint64_t r_end = r_start + it->second.size;
+        if (r_end <= start || r_start >= end) {
+            ++it;
+            continue;
+        }
+        if (r_start >= start && r_end <= end) {
+            it->second.perms = perms;
+            ++it;
+            continue;
+        }
+        MemRegion orig = std::move(it->second);
+        it = regions_.erase(it);
+        if (r_start < start) {
+            regions_[r_start] = MemRegion{r_start, start - r_start, orig.perms, orig.host_block, orig.host_offset};
+        }
+        uint64_t mid_start = std::max(r_start, start);
+        uint64_t mid_end = std::min(r_end, end);
+        regions_[mid_start] = MemRegion{mid_start, mid_end - mid_start, perms, orig.host_block,
+                                        orig.host_offset + static_cast<size_t>(mid_start - r_start)};
+        if (r_end > end) {
+            regions_[end] = MemRegion{end, r_end - end, orig.perms, orig.host_block,
+                                      orig.host_offset + static_cast<size_t>(end - r_start)};
+        }
+    }
+    return true;
 }
 
 bool MemoryManager::IsMapped(uint64_t addr, uint64_t size) const {
@@ -188,7 +339,6 @@ uint64_t MemoryManager::AllocateVirtual(uint64_t preferred_addr, uint64_t size, 
         uint64_t pref = AlignDown(preferred_addr, kPageSize);
         uint64_t end = AlignUp(preferred_addr + size, kPageSize);
         aligned_size = end - pref;
-        // Check if requested range overlaps existing mapped regions
         bool overlap = false;
         for (const auto& [base, reg] : regions_) {
             if (!(base + reg.size <= pref || base >= end)) {
@@ -251,7 +401,6 @@ uint64_t MemoryManager::AllocateHeap(uint64_t size, bool zero_init) {
     if (addr + aligned_size > heap_mapped_end_) {
         uint64_t map_start = AlignUp(heap_mapped_end_, kPageSize);
         uint64_t map_end = AlignUp(addr + aligned_size, kPageSize);
-        // Reserve at least 64KB chunk to reduce uc_mem_map calls
         map_end = std::max(map_end, std::min(heap_limit_, map_start + 0x10000ULL));
         if (!EnsureMappedRange(map_start, map_end - map_start, UC_PROT_READ | UC_PROT_WRITE)) {
             return 0;
@@ -329,6 +478,12 @@ bool MemoryManager::ReadBytes(uint64_t addr, void* out, size_t size) const {
     if (size == 0) {
         return true;
     }
+    if (const uint8_t* ptr = TranslateGuestPtr(addr, size)) {
+        std::memcpy(out, ptr, size);
+        ++direct_read_count_;
+        return true;
+    }
+    ++uc_read_count_;
     return uc_mem_read(uc_, addr, out, size) == UC_ERR_OK;
 }
 
@@ -339,11 +494,19 @@ bool MemoryManager::WriteBytes(uint64_t addr, const void* data, size_t size) {
     if (size == 0) {
         return true;
     }
+    if (uint8_t* ptr = TranslateGuestPtrWritable(addr, size, false)) {
+        std::memcpy(ptr, data, size);
+        return true;
+    }
     return uc_mem_write(uc_, addr, data, size) == UC_ERR_OK;
 }
 
 bool MemoryManager::ZeroFill(uint64_t addr, size_t size) {
     if (!uc_ || size == 0) {
+        return true;
+    }
+    if (uint8_t* ptr = TranslateGuestPtrWritable(addr, size, false)) {
+        std::memset(ptr, 0, size);
         return true;
     }
     constexpr size_t kChunk = 4096;
@@ -412,30 +575,69 @@ bool MemoryManager::WritePointer(uint64_t addr, uint64_t value) {
 
 std::string MemoryManager::ReadCString(uint64_t addr, size_t max_len) const {
     std::string out;
-    if (!uc_ || addr == 0) {
+    if (!uc_ || addr == 0 || max_len == 0) {
         return out;
     }
-    for (size_t i = 0; i < max_len; ++i) {
+    size_t scanned = 0;
+    while (scanned < max_len) {
+        RegionCacheSlot slot;
+        if (FindMappedRegionForRange(addr + scanned, 1, slot)) {
+            const uint8_t* p = slot.host_ptr + ((addr + scanned) - slot.base);
+            const size_t avail = std::min<size_t>(max_len - scanned, static_cast<size_t>(slot.end - (addr + scanned)));
+            const void* nul = std::memchr(p, '\0', avail);
+            if (nul) {
+                const size_t chunk = static_cast<size_t>(static_cast<const uint8_t*>(nul) - p);
+                out.append(reinterpret_cast<const char*>(p), chunk);
+                ++direct_read_count_;
+                return out;
+            }
+            out.append(reinterpret_cast<const char*>(p), avail);
+            scanned += avail;
+            ++direct_read_count_;
+            continue;
+        }
         uint8_t ch = 0;
-        if (!ReadBytes(addr + i, &ch, 1) || ch == 0) {
+        if (!ReadBytes(addr + scanned, &ch, 1) || ch == 0) {
             break;
         }
         out.push_back(static_cast<char>(ch));
+        ++scanned;
     }
     return out;
 }
 
 std::u16string MemoryManager::ReadWString(uint64_t addr, size_t max_chars) const {
     std::u16string out;
-    if (!uc_ || addr == 0) {
+    if (!uc_ || addr == 0 || max_chars == 0) {
         return out;
     }
-    for (size_t i = 0; i < max_chars; ++i) {
+    size_t scanned = 0;
+    while (scanned < max_chars) {
+        RegionCacheSlot slot;
+        const uint64_t cur_addr = addr + scanned * 2;
+        if (FindMappedRegionForRange(cur_addr, 2, slot)) {
+            const uint8_t* p = slot.host_ptr + (cur_addr - slot.base);
+            const size_t avail_chars = std::min<size_t>(
+                max_chars - scanned, static_cast<size_t>(slot.end - cur_addr) / 2);
+            for (size_t i = 0; i < avail_chars; ++i) {
+                uint16_t ch = 0;
+                std::memcpy(&ch, p + i * 2, 2);
+                if (ch == 0) {
+                    ++direct_read_count_;
+                    return out;
+                }
+                out.push_back(static_cast<char16_t>(ch));
+            }
+            scanned += avail_chars;
+            ++direct_read_count_;
+            continue;
+        }
         uint16_t ch = 0;
-        if (!ReadBytes(addr + i * 2, &ch, 2) || ch == 0) {
+        if (!ReadBytes(cur_addr, &ch, 2) || ch == 0) {
             break;
         }
         out.push_back(static_cast<char16_t>(ch));
+        ++scanned;
     }
     return out;
 }

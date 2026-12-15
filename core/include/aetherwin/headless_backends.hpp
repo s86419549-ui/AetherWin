@@ -66,6 +66,7 @@ private:
     float last_begin_clear_z_ = 1.0f;
     uint32_t frame_clear_ops_ = 0;
     uint32_t frame_draw_ops_ = 0;
+    uint32_t frame_vertex_count_ = 0;
     RenderFrameStats last_frame_stats_{};
     std::vector<uint8_t> last_framebuffer_;
     std::vector<std::vector<uint8_t>> fb_history_;

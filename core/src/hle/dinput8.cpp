@@ -319,19 +319,24 @@ uint64_t CreateDiDeviceCom(Emulator& emu, DiDeviceKind kind) {
                 if (gp.buttons & 0x0010U) btn_mask |= (1U << 7);
             }
             if (cbData >= 80) {
+                uint8_t joy_buf[80] = {};
+                auto store_u32 = [&](size_t off, uint32_t val) {
+                    std::memcpy(joy_buf + off, &val, sizeof(uint32_t));
+                };
                 for (size_t a = 0; a < 6; ++a) {
-                    ctx.Memory().WriteU32(lpvData + a * 4, static_cast<uint32_t>(axes[a]));
+                    store_u32(a * 4, static_cast<uint32_t>(axes[a]));
                 }
                 const int32_t slider_neutral = AxisNeutral(dev->range_min[0], dev->range_max[0]);
-                ctx.Memory().WriteU32(lpvData + 24, static_cast<uint32_t>(slider_neutral));
-                ctx.Memory().WriteU32(lpvData + 28, static_cast<uint32_t>(slider_neutral));
-                ctx.Memory().WriteU32(lpvData + 32, pov0);
-                ctx.Memory().WriteU32(lpvData + 36, 0xFFFFFFFFU);
-                ctx.Memory().WriteU32(lpvData + 40, 0xFFFFFFFFU);
-                ctx.Memory().WriteU32(lpvData + 44, 0xFFFFFFFFU);
+                store_u32(24, static_cast<uint32_t>(slider_neutral));
+                store_u32(28, static_cast<uint32_t>(slider_neutral));
+                store_u32(32, pov0);
+                store_u32(36, 0xFFFFFFFFU);
+                store_u32(40, 0xFFFFFFFFU);
+                store_u32(44, 0xFFFFFFFFU);
                 for (int b = 0; b < 32; ++b) {
-                    ctx.Memory().WriteU8(lpvData + 48 + b, (btn_mask & (1U << b)) ? 0x80 : 0);
+                    joy_buf[48 + b] = (btn_mask & (1U << b)) ? 0x80 : 0;
                 }
+                ctx.Memory().WriteBytes(lpvData, joy_buf, sizeof(joy_buf));
             }
             if (!dev->has_logged_joy || axes != dev->last_axes ||
                 pov0 != dev->last_pov || btn_mask != dev->last_btns) {

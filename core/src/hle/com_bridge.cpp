@@ -8,11 +8,15 @@
 namespace aetherwin::hle {
 
 std::shared_ptr<ComObjectStore> GetComStore(Emulator& emu) {
+    if (const auto& cached = emu.CachedComStore()) {
+        return cached;
+    }
     auto store = emu.GetStateObject<ComObjectStore>("com_store");
     if (!store) {
         store = std::make_shared<ComObjectStore>();
         emu.SetStateObject("com_store", store);
     }
+    emu.SetCachedComStore(store);
     return store;
 }
 

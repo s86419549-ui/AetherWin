@@ -11,6 +11,8 @@
 #include "aetherwin/hle/d3d_common.hpp"
 #include "aetherwin/hle/dsound.hpp"
 #include "aetherwin/input_keys.hpp"
+#include "aetherwin/perf_stats.hpp"
+#include "aetherwin/render_opt.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -1149,6 +1151,194 @@ void RunSuiteD3d8TexAudio() {
           "d3d8_tex_audio produced non-zero streamed+mixed PCM (" + std::to_string(audio.TotalSubmittedFrames()) + " frames)");
 }
 
+void RunSuitePerfOpt() {
+    std::cout << "=== Running PerfOpt Suite ===\n";
+
+    // 1. RingBumpAllocator unit tests (alignment, 3 slots, Reserve/Allocate growth, reset)
+    {
+        aetherwin::RingBumpAllocator alloc(8192);
+        auto a0 = alloc.Allocate(0, 100, 16);
+        auto a1 = alloc.Allocate(0, 64, 256);
+        auto a2 = alloc.Allocate(1, 512, 16);
+        Check(a0.offset == 0 && !a0.grew, "perf_opt RingBumpAllocator first alloc at offset 0");
+        Check(a1.offset == 256 && (a1.offset % 256 == 0), "perf_opt RingBumpAllocator aligns 256B cleanly");
+        Check(a2.offset == 0 && alloc.SlotUsed(0) == 320 && alloc.SlotUsed(1) == 512,
+              "perf_opt RingBumpAllocator keeps slots independent");
+
+        size_t new_cap = 0;
+        bool grew_fit = alloc.Reserve(0, 1024, new_cap);
+        Check(!grew_fit && new_cap == 8192, "perf_opt Reserve returns false when fitting in capacity");
+
+        bool grew_big = alloc.Reserve(0, 20000, new_cap);
+        Check(grew_big && new_cap >= 20000 && (new_cap % 4096 == 0) && alloc.SlotUsed(0) == 0,
+              "perf_opt Reserve grows capacity cleanly & resets offset for atomic multi-slice draw");
+
+        auto a3 = alloc.Allocate(2, 12000, 16);
+        Check(a3.grew && alloc.TotalGrows() == 2,
+              "perf_opt Allocate grows slot independently & tracks TotalGrows");
+        alloc.BeginFrame(0);
+        Check(alloc.SlotUsed(0) == 0 && alloc.SlotUsed(1) == 512,
+              "perf_opt BeginFrame resets target slot only");
+    }
+
+    // 2. DrawBatching & compact state cache keys
+    {
+        aetherwin::D3DDrawCommand d1;
+        d1.primitive_type = aetherwin::D3DPrimitiveKind::TriangleList;
+        d1.is_2d_rhw = true;
+        d1.texture = 42;
+        d1.alpha_blend_enable = true;
+        d1.vertices.resize(4);
+        d1.indices = {0, 1, 2, 1, 3, 2};
+
+        aetherwin::D3DDrawCommand d2 = d1;
+        Check(aetherwin::CanBatchDrawCommands(d1, d2), "perf_opt CanBatchDrawCommands matches identical 2D state");
+        Check(aetherwin::TryAppendBatchedDraw(d1, d2), "perf_opt TryAppendBatchedDraw merges indexed quads");
+        Check(d1.vertices.size() == 8 && d1.indices.size() == 12 &&
+                  d1.indices[6] == 4 && d1.indices[10] == 7,
+              "perf_opt TryAppendBatchedDraw offsets appended indices by base vertex 4");
+
+        // Unindexed TriangleList merge path
+        aetherwin::D3DDrawCommand u1;
+        u1.primitive_type = aetherwin::D3DPrimitiveKind::TriangleList;
+        u1.is_2d_rhw = true;
+        u1.vertices.resize(3);
+        aetherwin::D3DDrawCommand u2 = u1;
+        Check(aetherwin::TryAppendBatchedDraw(u1, u2) && u1.vertices.size() == 6 && u1.indices.empty(),
+              "perf_opt TryAppendBatchedDraw fast-paths unindexed TriangleList");
+
+        // Incompatible state checks
+        aetherwin::D3DDrawCommand diff_tex = d2;
+        diff_tex.texture = 99;
+        Check(!aetherwin::CanBatchDrawCommands(d1, diff_tex), "perf_opt splits batch on different texture");
+
+        aetherwin::D3DDrawCommand diff_blend = d2;
+        diff_blend.alpha_blend_enable = false;
+        Check(!aetherwin::CanBatchDrawCommands(d1, diff_blend), "perf_opt splits batch on blend state change");
+
+        aetherwin::D3DDrawCommand diff_aref = d2;
+        diff_aref.alpha_ref = 0.5f;
+        Check(!aetherwin::CanBatchDrawCommands(d1, diff_aref), "perf_opt splits batch on alpha_ref change");
+
+        aetherwin::D3DDrawCommand d3d_a = d2;
+        d3d_a.is_2d_rhw = false;
+        aetherwin::D3DDrawCommand d3d_b = d3d_a;
+        d3d_b.mvp[12] = 10.0f;
+        Check(!aetherwin::CanBatchDrawCommands(d3d_a, d3d_b), "perf_opt splits 3D batch on different MVP");
+
+        aetherwin::D3DDrawCommand huge = d2;
+        huge.vertices.resize(65530);
+        Check(!aetherwin::CanBatchDrawCommands(d1, huge), "perf_opt splits batch exceeding 65535 verts");
+
+        Check(aetherwin::MakePsoCacheKey(true, 5, 6, 1, true) ==
+                  aetherwin::MakePsoCacheKey(true, 5, 6, 1, true) &&
+                  aetherwin::MakePsoCacheKey(true, 5, 6, 1, true) !=
+                      aetherwin::MakePsoCacheKey(true, 5, 2, 1, true) &&
+                  aetherwin::MakeDepthStencilCacheKey(true, true, 4) !=
+                      aetherwin::MakeDepthStencilCacheKey(false, false, 8) &&
+                  aetherwin::MakeSamplerCacheKey(1, 3) != aetherwin::MakeSamplerCacheKey(3, 3),
+              "perf_opt compact PSO/DepthStencil/Sampler keys uniquely distinguish states");
+    }
+
+    // 3. Guest 125-frame run: MemoryManager::TranslateGuestPtr, [PERF] emission, Zero-Alloc HLE history
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "perf_opt_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_perf_opt";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error) {
+            std::cerr << "  [perf_opt] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "perf_opt LoadExecutable (" + load_err + ")");
+
+    // Direct pointer tests on initialized MemoryManager
+    {
+        auto& mem = emu.Memory();
+        mem.ConsumeUcReadCount();
+        mem.ConsumeDirectReadCount();
+        uint64_t heap_ptr = mem.AllocateHeap(256, true);
+        Check(heap_ptr != 0, "perf_opt AllocateHeap for direct-ptr test");
+        const uint8_t* direct_r = mem.TranslateGuestPtr(heap_ptr, 64);
+        uint8_t* direct_w = mem.TranslateGuestPtrWritable(heap_ptr, 64);
+        Check(direct_r != nullptr && direct_w != nullptr, "perf_opt TranslateGuestPtr returns non-null for RW heap");
+        mem.WriteU32(heap_ptr + 8, 0xCAFEBABEU);
+        uint32_t read_back = mem.ReadU32(heap_ptr + 8);
+        uint32_t raw_back = 0;
+        std::memcpy(&raw_back, direct_r + 8, 4);
+        Check(read_back == 0xCAFEBABEU && raw_back == 0xCAFEBABEU,
+              "perf_opt direct-ptr read/write roundtrip matches guest RAM");
+        Check(mem.DirectReadCount() > 0 && mem.UcReadCount() == 0,
+              "perf_opt in-region ReadU32 used direct host memory (ucReads == 0)");
+        Check(mem.TranslateGuestPtr(0x00001000ULL, 16) == nullptr,
+              "perf_opt TranslateGuestPtr rejects unmapped memory");
+        Check(mem.TranslateGuestPtrWritable(aetherwin::layout32::kReturnSentinel, 4) == nullptr,
+              "perf_opt TranslateGuestPtrWritable rejects exec page to preserve TB invalidation");
+    }
+
+    uint32_t iters = 0;
+    while (!emu.HasExited() && !emu.HasFaulted() && iters < 400) {
+        if (!emu.RunFrame(200000)) {
+            break;
+        }
+        ++iters;
+    }
+    Check(emu.HasExited() && !emu.HasFaulted() && emu.ExitCode() == 0,
+          "perf_opt 125-frame RunFrame loop exited cleanly with code 0");
+    Check(console_out.find("PERF_OPT_OK frames=125") != std::string::npos,
+          "perf_opt guest printed PERF_OPT_OK (" + console_out + ")");
+    Check(render.PresentCount() == 125,
+          "perf_opt rendered 125 Present frames (got " + std::to_string(render.PresentCount()) + ")");
+    Check(render.TotalDrawCount() >= 125U * 9U,
+          "perf_opt rendered >= 1125 draws (got " + std::to_string(render.TotalDrawCount()) + ")");
+
+    std::string perf_line;
+    for (const auto& l : logs) {
+        if (l.rfind("[PERF]", 0) == 0) {
+            perf_line = l;
+            break;
+        }
+    }
+    Check(!perf_line.empty(), "perf_opt emitted [PERF] summary line at 120 frames");
+    if (!perf_line.empty()) {
+        Check(perf_line.find("fps=") != std::string::npos &&
+                  perf_line.find("frameMs=") != std::string::npos &&
+                  perf_line.find("cpuEmu=") != std::string::npos &&
+                  perf_line.find("d3d=") != std::string::npos &&
+                  perf_line.find("draws=") != std::string::npos &&
+                  perf_line.find("verts=") != std::string::npos &&
+                  perf_line.find("hleCalls=") != std::string::npos &&
+                  perf_line.find("ucReads=") != std::string::npos,
+              "perf_opt [PERF] line contains all required telemetry fields: " + perf_line);
+    }
+
+    std::string dump = emu.Cpu().BuildStateDump("perf_opt_dump");
+    Check(dump.find("Recent HLE calls") != std::string::npos &&
+              (dump.find("ExitProcess") != std::string::npos || dump.find("Present") != std::string::npos),
+          "perf_opt zero-alloc HLE ring buffer preserved recent API names in BuildStateDump");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1191,6 +1381,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "d3d8_tex_audio" || suite == "all") {
         RunSuiteD3d8TexAudio();
+    }
+    if (suite == "perf_opt" || suite == "all") {
+        RunSuitePerfOpt();
     }
 
     return g_failed ? 1 : 0;

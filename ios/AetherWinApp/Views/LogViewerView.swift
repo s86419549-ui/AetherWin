@@ -234,7 +234,7 @@ struct LogViewerView: View {
            line.contains("[HLE][MISS]") || line.contains("[D3D][STUB]") {
             return .orange
         }
-        if line.contains("[BOOT]") || line.contains("[D3D") || line.contains("[AUDIO]") || line.contains("[INPUT]") || line.contains("[EXIT]") {
+        if line.contains("[BOOT]") || line.contains("[D3D") || line.contains("[AUDIO]") || line.contains("[INPUT]") || line.contains("[PERF]") || line.contains("[EXIT]") {
             return .cyan
         }
         return .primary

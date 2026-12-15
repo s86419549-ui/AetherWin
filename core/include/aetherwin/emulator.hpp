@@ -16,10 +16,15 @@
 #include "aetherwin/hle/handle_table.hpp"
 #include "aetherwin/memory_manager.hpp"
 #include "aetherwin/pe_loader.hpp"
+#include "aetherwin/perf_stats.hpp"
 #include "aetherwin/types.hpp"
 #include "aetherwin/vfs.hpp"
 
 namespace aetherwin {
+
+namespace hle {
+class ComObjectStore;
+}
 
 struct EmulatorConfig {
     bool deterministic_clock = false;
@@ -137,6 +142,11 @@ public:
     IInputBackend* InputBackend() const noexcept { return input_backend_; }
 
     const std::string& CommandLineUtf8() const noexcept { return config_.command_line; }
+    bool IsDeterministicClock() const noexcept { return config_.deterministic_clock; }
+    void AddD3DTimeUs(uint64_t us) noexcept { frame_d3d_us_ += us; }
+
+    const std::shared_ptr<hle::ComObjectStore>& CachedComStore() const noexcept { return com_store_cache_; }
+    void SetCachedComStore(std::shared_ptr<hle::ComObjectStore> store) { com_store_cache_ = std::move(store); }
 
     // TLS slots
     uint32_t AllocTlsSlot();
@@ -192,6 +202,9 @@ private:
     std::vector<bool> tls_allocated_;
     std::vector<uint64_t> tls_values_;
     std::unordered_map<std::string, std::shared_ptr<void>> state_objects_;
+    std::shared_ptr<hle::ComObjectStore> com_store_cache_;
+    PerfReporter perf_reporter_;
+    uint64_t frame_d3d_us_ = 0;
 
     struct DiagCounter {
         LogLevel level = LogLevel::Warn;

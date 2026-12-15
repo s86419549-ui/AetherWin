@@ -16,6 +16,8 @@ private struct MetalGameView: UIViewRepresentable {
     func makeUIView(context: Context) -> MTKView {
         let view = MTKView()
         view.backgroundColor = .black
+        view.framebufferOnly = true
+        view.contentScaleFactor = min(UIScreen.main.scale, 2.0)
         runner.attachMetalView(view)
         return view
     }
