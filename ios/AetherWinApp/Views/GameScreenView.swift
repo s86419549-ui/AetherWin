@@ -33,7 +33,7 @@ private final class VirtualPadUIView: UIView {
     private let bgLayer = CAShapeLayer()
     private let titleLabel = UILabel()
     private var activeTouch: UITouch?
-    private var anchorPoint: CGPoint = .zero
+    private var touchAnchorPoint: CGPoint = .zero
     private var lastPoint: CGPoint = .zero
     private var sentLeft = false
     private var sentRight = false
@@ -82,7 +82,7 @@ private final class VirtualPadUIView: UIView {
         guard activeTouch == nil, let t = touches.first else { return }
         activeTouch = t
         let loc = t.location(in: self)
-        anchorPoint = (touchMode == .virtualGamepad) ? CGPoint(x: bounds.midX, y: bounds.midY) : loc
+        touchAnchorPoint = (touchMode == .virtualGamepad) ? CGPoint(x: bounds.midX, y: bounds.midY) : loc
         lastPoint = loc
         if touchMode == .virtualGamepad {
             handleDirectional(loc: loc)
@@ -119,8 +119,8 @@ private final class VirtualPadUIView: UIView {
 
     private func handleDirectional(loc: CGPoint) {
         let radius: CGFloat = 48.0
-        let rawX = max(-1.0, min(1.0, (loc.x - anchorPoint.x) / radius))
-        let rawY = max(-1.0, min(1.0, (loc.y - anchorPoint.y) / radius))
+        let rawX = max(-1.0, min(1.0, (loc.x - touchAnchorPoint.x) / radius))
+        let rawY = max(-1.0, min(1.0, (loc.y - touchAnchorPoint.y) / radius))
         let dz = max(deadzone, 0.15)
         let fx = abs(rawX) < dz ? 0.0 : rawX
         let fy = abs(rawY) < dz ? 0.0 : rawY
