@@ -49,7 +49,14 @@ void HeadlessRenderBackend::DestroyTexture(TextureHandle handle) {
     textures_.erase(handle);
 }
 
-void HeadlessRenderBackend::BeginFrame(uint32_t /*clear_flags*/, uint32_t /*clear_argb*/, float /*clear_z*/) {
+void HeadlessRenderBackend::BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) {
+    last_begin_clear_flags_ = clear_flags;
+    last_begin_clear_argb_ = clear_argb;
+    last_begin_clear_z_ = clear_z;
+}
+
+void HeadlessRenderBackend::SubmitClear(const D3DClearCommand& cmd) {
+    clear_commands_.push_back(cmd);
 }
 
 void HeadlessRenderBackend::SubmitDrawCommand(const D3DDrawCommand& cmd) {
@@ -88,7 +95,11 @@ bool HeadlessRenderBackend::GetHistoryFramebufferPixel(size_t frame_index, uint3
 void HeadlessRenderBackend::ResetStats() {
     fb_present_count_ = 0;
     present_count_ = 0;
+    last_begin_clear_flags_ = 0;
+    last_begin_clear_argb_ = 0xFF000000U;
+    last_begin_clear_z_ = 1.0f;
     fb_history_.clear();
+    clear_commands_.clear();
     draw_commands_.clear();
 }
 

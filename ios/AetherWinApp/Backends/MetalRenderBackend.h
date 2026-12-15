@@ -26,20 +26,31 @@ public:
     void DestroyTexture(TextureHandle handle) override;
 
     void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) override;
+    void SubmitClear(const D3DClearCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void EndFrameAndPresent() override;
 
 private:
+    struct MetalRenderOp {
+        bool is_clear = false;
+        D3DDrawCommand draw{};
+        D3DClearCommand clear{};
+    };
+
     id<MTLRenderPipelineState> GetOrCreatePipeline(bool is_2d_rhw, bool textured,
                                                    bool alpha_blend, uint32_t src_blend,
                                                    uint32_t dst_blend, uint32_t blend_op,
-                                                   MTLPixelFormat color_fmt);
+                                                   bool color_write_enable,
+                                                   MTLPixelFormat color_fmt,
+                                                   MTLPixelFormat depth_fmt);
+    id<MTLDepthStencilState> GetOrCreateDepthStencilState(bool z_enable, bool z_write_enable, uint32_t z_func);
     id<MTLSamplerState> GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v);
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> command_queue_ = nil;
     id<MTLLibrary> shader_lib_ = nil;
     std::unordered_map<uint32_t, id<MTLSamplerState>> sampler_cache_;
+    std::unordered_map<uint32_t, id<MTLDepthStencilState>> depth_stencil_cache_;
     __weak MTKView *mtk_view_ = nil;
     id<MTKViewDelegate> delegate_ = nil;
 
@@ -52,10 +63,14 @@ private:
     id<MTLTexture> gdi_fb_texture_ = nil;
     bool has_gdi_fb_ = false;
 
+    uint32_t pending_clear_flags_ = 0;
     uint32_t pending_clear_argb_ = 0xFF000000U;
-    std::vector<D3DDrawCommand> staging_cmds_;
-    std::vector<D3DDrawCommand> ready_cmds_;
+    float pending_clear_z_ = 1.0f;
+    std::vector<MetalRenderOp> staging_ops_;
+    std::vector<MetalRenderOp> ready_ops_;
+    uint32_t ready_clear_flags_ = 0;
     uint32_t ready_clear_argb_ = 0xFF000000U;
+    float ready_clear_z_ = 1.0f;
 
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pso_cache_;
 };

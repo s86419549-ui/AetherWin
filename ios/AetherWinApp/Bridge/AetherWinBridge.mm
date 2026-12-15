@@ -199,6 +199,17 @@ void AetherWinExceptionHandler(NSException *exception) {
         _archName = @"Unknown";
 
         __weak AetherWinRunner *weakSelf = self;
+        _inputBackend->SetLogCallback([weakSelf](const std::string& msg) {
+            std::string formatted = std::string("[INFO] ") + msg;
+            AppendFormattedLog(formatted, false);
+            AetherWinRunner *strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.onLogMessage) return;
+            NSString *line = [NSString stringWithUTF8String:formatted.c_str()];
+            if (!line) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (strongSelf.onLogMessage) strongSelf.onLogMessage(line);
+            });
+        });
         _emu->SetLogCallback([weakSelf](aetherwin::LogLevel lvl, const std::string& msg) {
             const char *tag = (lvl == aetherwin::LogLevel::Error) ? "[ERR]" :
                               (lvl == aetherwin::LogLevel::Warn) ? "[WARN]" : "[INFO]";
@@ -325,10 +336,12 @@ void AetherWinExceptionHandler(NSException *exception) {
 
 - (void)pause {
     _paused.store(true);
+    if (_inputBackend) _inputBackend->ReleaseAll();
 }
 
 - (void)stop {
     _running.store(false);
+    if (_inputBackend) _inputBackend->ReleaseAll();
     if (_emu) _emu->Stop();
     if (_emuThread.joinable()) _emuThread.join();
     if (_audioBackend) _audioBackend->Shutdown();
@@ -359,6 +372,10 @@ void AetherWinExceptionHandler(NSException *exception) {
 
 - (void)sendVirtualGamepadLeftStickX:(float)x y:(float)y {
     if (_inputBackend) _inputBackend->SetVirtualGamepadLeftStick(x, y);
+}
+
+- (void)releaseAllInputs {
+    if (_inputBackend) _inputBackend->ReleaseAll();
 }
 
 + (BOOL)isJITEnabled {

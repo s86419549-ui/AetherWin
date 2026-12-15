@@ -730,6 +730,110 @@ void RunSuiteFpuD3d8() {
     }
 }
 
+void RunSuiteD3d83dInput() {
+    std::cout << "=== Running Suite D3D8 3D & Input Neutral/Trace ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "d3d8_3d_input_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_d3d8_3d_input";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+    input.SetGamepadCount(0);
+
+    input.SetPollCallback([](uint32_t poll_idx, aetherwin::HeadlessInputBackend& inp) {
+        if (poll_idx >= 1) {
+            inp.SetGamepadCount(1);
+            aetherwin::GamepadState neutral{};
+            neutral.left_x = 0.0f;
+            neutral.left_y = 0.0f;
+            inp.SetGamepadState(0, neutral);
+            inp.SetKey(aetherwin::dik::Z, true);
+        }
+    });
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error || lvl == aetherwin::LogLevel::Warn) {
+            std::cerr << "  [d3d8_3d_input] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "d3d8_3d_input LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "d3d8_3d_input RunToExit");
+    Check(emu.ExitCode() == 0, "d3d8_3d_input ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("D3D8_3D_INPUT_OK") != std::string::npos,
+          "d3d8_3d_input output D3D8_3D_INPUT_OK (" + console_out + ")");
+
+    // Verify Clear commands (sub-rect clear + mid-frame Z-only clear)
+    const auto& clears = render.ClearCommands();
+    Check(clears.size() == 2, "d3d8_3d_input 2 SubmitClear commands recorded (got " + std::to_string(clears.size()) + ")");
+    if (clears.size() >= 2) {
+        Check(clears[0].flags == 3 && clears[0].x == 32 && clears[0].y == 16 &&
+                  clears[0].width == 384 && clears[0].height == 448 && clears[0].argb == 0xFF102030U,
+              "d3d8_3d_input clears[0] sub-rect (32,16,384x448) Target|Z recorded");
+        Check(clears[1].flags == 2 && clears[1].x == 32 && clears[1].y == 16 &&
+                  clears[1].width == 384 && clears[1].height == 448,
+              "d3d8_3d_input clears[1] mid-frame Z-only clear clipped to viewport");
+    }
+
+    // Verify BackBuffer quad + 3D XYZ draw + untextured RHW + NULL-tex RHW
+    const auto& cmds = render.DrawCommands();
+    Check(cmds.size() == 4, "d3d8_3d_input 4 DrawCommands recorded (got " + std::to_string(cmds.size()) + ")");
+    if (cmds.size() >= 4) {
+        const auto& c3d = cmds[1];
+        Check(!c3d.is_2d_rhw && c3d.has_texcoord && c3d.texture != 0,
+              "d3d8_3d_input cmd[1] is 3D non-RHW textured draw");
+        Check(c3d.viewport_x == 32 && c3d.viewport_y == 16 &&
+                  c3d.viewport_width == 384 && c3d.viewport_height == 448,
+              "d3d8_3d_input cmd[1] viewport (32,16,384x448) propagated");
+        Check(c3d.z_enable && c3d.z_write_enable && c3d.z_func == 4 && c3d.cull_mode == 2,
+              "d3d8_3d_input cmd[1] Z/Cull states propagated");
+        Check(c3d.fog_enable && c3d.fog_table_mode == 3 && c3d.fog_vertex_mode == 0 &&
+                  std::fabs(c3d.fog_start - 5.0f) < 1e-4f && std::fabs(c3d.fog_end - 50.0f) < 1e-4f &&
+                  std::fabs(c3d.fog_density - 0.05f) < 1e-4f,
+              "d3d8_3d_input cmd[1] fog table/start/end/density propagated");
+        Check(c3d.color_op == 4 && c3d.color_arg1 == 2 && c3d.color_arg2 == 3 &&
+                  c3d.alpha_op == 2 && c3d.alpha_arg1 == 0 && c3d.texture_factor == 0x80406080U,
+              "d3d8_3d_input cmd[1] TSS0 & TEXTUREFACTOR propagated");
+
+        // Verify row-vector MVP transform on v0=(0, 1, 0) -> world(+2,0,0) -> view(+0,0,+10) -> proj(zn=1,zf=100)
+        float clip[4] = {};
+        aetherwin::hle::D3DDeviceState::TransformPoint3D(c3d.mvp, 0.0f, 1.0f, 0.0f, clip);
+        const float ndc_z = clip[2] / clip[3];
+        Check(std::fabs(clip[0] - 2.0f) < 1e-4f && std::fabs(clip[1] - 1.0f) < 1e-4f &&
+                  std::fabs(clip[3] - 10.0f) < 1e-4f && ndc_z >= 0.0f && ndc_z <= 1.0f,
+              "d3d8_3d_input cmd[1] row-vector MVP transform exact & Z/W in [0,1]");
+
+        Check(cmds[2].is_2d_rhw && !cmds[2].has_texcoord && cmds[2].texture == 0,
+              "d3d8_3d_input cmd[2] no-TEX1 FVF clears bound texture (texture==0)");
+        Check(cmds[3].is_2d_rhw && cmds[3].has_texcoord && cmds[3].texture == 0,
+              "d3d8_3d_input cmd[3] SetTexture(0,NULL) yields texture==0");
+    }
+
+    size_t d3d_3d_trace = 0;
+    size_t input_trace_joy = 0;
+    for (const auto& l : logs) {
+        if (l.find("[D3D][TRACE] 3D") != std::string::npos) ++d3d_3d_trace;
+        if (l.find("[INPUT][TRACE] DirectInput8/Joystick") != std::string::npos) ++input_trace_joy;
+    }
+    Check(d3d_3d_trace >= 2, "d3d8_3d_input emitted 3D [D3D][TRACE] logs (" + std::to_string(d3d_3d_trace) + ")");
+    // Only 2 distinct joystick states logged (default 0..65535 neutral, then -1000..1000 neutral; 4 idle polls didn't spam)
+    Check(input_trace_joy == 2, "d3d8_3d_input [INPUT][TRACE] joystick logged only on state change (got " + std::to_string(input_trace_joy) + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -763,6 +867,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "fpu_d3d8" || suite == "all") {
         RunSuiteFpuD3d8();
+    }
+    if (suite == "d3d8_3d_input" || suite == "all") {
+        RunSuiteD3d83dInput();
     }
 
     return g_failed ? 1 : 0;

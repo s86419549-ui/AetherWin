@@ -14,6 +14,7 @@ struct FrameUniforms {
     float4 fogParams;     // fogEnable, fogStart, fogEnd, alphaTestEnable
     float4 extraParams;   // alphaRef, alphaFunc, hasTexture, unused
     float4 textureFactor; // r, g, b, a
+    float4 fogExtra;      // fogTableMode, fogVertexMode, fogDensity, isPerspective
     uint4 tssColor;       // colorOp, arg1, arg2, unused
     uint4 tssAlpha;       // alphaOp, arg1, arg2, unused
 };
@@ -23,7 +24,25 @@ struct VertexOut {
     float4 color;
     float2 uv;
     float fogFactor;
+    float eyeDepth;
+    float applyFog;
 };
+
+inline float compute_fog_factor(uint mode, float dist, float start, float end, float density) {
+    if (mode == 1u) {           // D3DFOG_EXP
+        return clamp(exp(-density * dist), 0.0, 1.0);
+    } else if (mode == 2u) {    // D3DFOG_EXP2
+        float f = density * dist;
+        return clamp(exp(-(f * f)), 0.0, 1.0);
+    } else if (mode == 3u) {    // D3DFOG_LINEAR
+        float range = end - start;
+        if (abs(range) < 1e-5) {
+            return (dist <= start) ? 1.0 : 0.0;
+        }
+        return clamp((end - dist) / range, 0.0, 1.0);
+    }
+    return 1.0;
+}
 
 vertex VertexOut vs_2d_rhw(VertexIn in [[stage_in]],
                            constant FrameUniforms& u [[buffer(1)]]) {
@@ -37,6 +56,8 @@ vertex VertexOut vs_2d_rhw(VertexIn in [[stage_in]],
     out.color = in.color;
     out.uv = in.uv;
     out.fogFactor = 1.0;
+    out.eyeDepth = 0.0;
+    out.applyFog = 0.0;
     return out;
 }
 
@@ -47,10 +68,14 @@ vertex VertexOut vs_3d_mvp(VertexIn in [[stage_in]],
     out.position = pos;
     out.color = in.color;
     out.uv = in.uv;
-    if (u.fogParams.x > 0.5) {
-        float dist = abs(pos.w);
-        float range = max(u.fogParams.z - u.fogParams.y, 0.0001);
-        out.fogFactor = clamp((u.fogParams.z - dist) / range, 0.0, 1.0);
+    float depth = (u.fogExtra.w > 0.5)
+                      ? abs(pos.w)
+                      : clamp(pos.z / max(abs(pos.w), 1e-5), 0.0, 1.0);
+    out.eyeDepth = depth;
+    out.applyFog = 1.0;
+    uint vtxMode = uint(u.fogExtra.y + 0.5);
+    if (u.fogParams.x > 0.5 && vtxMode != 0u) {
+        out.fogFactor = compute_fog_factor(vtxMode, depth, u.fogParams.y, u.fogParams.z, u.fogExtra.z);
     } else {
         out.fogFactor = 1.0;
     }
@@ -58,16 +83,18 @@ vertex VertexOut vs_3d_mvp(VertexIn in [[stage_in]],
 }
 
 inline bool eval_alpha_test(float alpha, float ref, uint func) {
+    int a8 = int(round(clamp(alpha, 0.0, 1.0) * 255.0));
+    int r8 = int(round(clamp(ref, 0.0, 1.0) * 255.0));
     switch (func) {
-        case 1: return false;              // D3DCMP_NEVER
-        case 2: return alpha < ref;        // D3DCMP_LESS
-        case 3: return abs(alpha - ref) < (0.5 / 255.0);  // D3DCMP_EQUAL
-        case 4: return alpha <= ref;       // D3DCMP_LESSEQUAL
-        case 5: return alpha > ref;        // D3DCMP_GREATER
-        case 6: return abs(alpha - ref) >= (0.5 / 255.0); // D3DCMP_NOTEQUAL
-        case 7: return alpha >= ref;       // D3DCMP_GREATEREQUAL
-        case 8: return true;               // D3DCMP_ALWAYS
-        default: return alpha >= ref;
+        case 1: return false;      // D3DCMP_NEVER
+        case 2: return a8 < r8;    // D3DCMP_LESS
+        case 3: return a8 == r8;   // D3DCMP_EQUAL
+        case 4: return a8 <= r8;   // D3DCMP_LESSEQUAL
+        case 5: return a8 > r8;    // D3DCMP_GREATER
+        case 6: return a8 != r8;   // D3DCMP_NOTEQUAL
+        case 7: return a8 >= r8;   // D3DCMP_GREATEREQUAL
+        case 8: return true;       // D3DCMP_ALWAYS
+        default: return true;
     }
 }
 
@@ -123,11 +150,35 @@ inline float combine_tss_alpha(uint op, float a1, float a2, float diffA) {
     }
 }
 
+inline float3 apply_stage_fog(float3 rgb, VertexOut in, constant FrameUniforms& u) {
+    if (u.fogParams.x <= 0.5 || in.applyFog <= 0.5) {
+        return rgb;
+    }
+    uint tblMode = uint(u.fogExtra.x + 0.5);
+    uint vtxMode = uint(u.fogExtra.y + 0.5);
+    if (tblMode != 0u) {
+        float f = compute_fog_factor(tblMode, in.eyeDepth, u.fogParams.y, u.fogParams.z, u.fogExtra.z);
+        return mix(u.fogColor.rgb, rgb, f);
+    }
+    if (vtxMode != 0u) {
+        return mix(u.fogColor.rgb, rgb, in.fogFactor);
+    }
+    return rgb;
+}
+
 fragment float4 fs_textured(VertexOut in [[stage_in]],
                             constant FrameUniforms& u [[buffer(1)]],
                             texture2d<float> tex [[texture(0)]],
                             sampler samp [[sampler(0)]]) {
     float4 texCol = tex.sample(samp, in.uv);
+    if (u.tssColor.x == 1u) {
+        float4 c = in.color;
+        if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {
+            discard_fragment();
+        }
+        c.rgb = apply_stage_fog(c.rgb, in, u);
+        return c;
+    }
     float4 a1c = select_tss_arg(u.tssColor.y, texCol, in.color, u.textureFactor);
     float4 a2c = select_tss_arg(u.tssColor.z, texCol, in.color, u.textureFactor);
     float4 a1a = select_tss_arg(u.tssAlpha.y, texCol, in.color, u.textureFactor);
@@ -138,43 +189,59 @@ fragment float4 fs_textured(VertexOut in [[stage_in]],
     if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {
         discard_fragment();
     }
-    if (u.fogParams.x > 0.5) {
-        c.rgb = mix(u.fogColor.rgb, c.rgb, in.fogFactor);
-    }
+    c.rgb = apply_stage_fog(c.rgb, in, u);
     return c;
 }
 
 fragment float4 fs_untextured(VertexOut in [[stage_in]],
                               constant FrameUniforms& u [[buffer(1)]]) {
-    float4 texCol = float4(1.0);
-    float4 a1c = select_tss_arg(u.tssColor.y, texCol, in.color, u.textureFactor);
-    float4 a2c = select_tss_arg(u.tssColor.z, texCol, in.color, u.textureFactor);
-    float4 a1a = select_tss_arg(u.tssAlpha.y, texCol, in.color, u.textureFactor);
-    float4 a2a = select_tss_arg(u.tssAlpha.z, texCol, in.color, u.textureFactor);
     float4 c;
     if (u.tssColor.x == 1u) {
-        c.rgb = in.color.rgb;
-    } else if (u.tssColor.y == 2u && u.tssColor.x == 4u) {
-        c.rgb = a2c.rgb;
-    } else if (u.tssColor.y == 2u && u.tssColor.x == 2u) {
-        c.rgb = in.color.rgb;
+        c = in.color;
     } else {
-        c.rgb = combine_tss_rgb(u.tssColor.x, a1c.rgb, a2c.rgb, texCol, in.color, u.textureFactor);
-    }
-    if (u.tssAlpha.x == 1u) {
-        c.a = in.color.a;
-    } else if (u.tssAlpha.y == 2u && u.tssAlpha.x == 4u) {
-        c.a = a2a.a;
-    } else if (u.tssAlpha.y == 2u && u.tssAlpha.x == 2u) {
-        c.a = in.color.a;
-    } else {
-        c.a = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, in.color.a);
+        float4 texCol = float4(1.0);
+        bool c1Tex = ((u.tssColor.y & 0x0Fu) == 2u);
+        bool c2Tex = ((u.tssColor.z & 0x0Fu) == 2u);
+        float4 a1c = select_tss_arg(u.tssColor.y, texCol, in.color, u.textureFactor);
+        float4 a2c = select_tss_arg(u.tssColor.z, texCol, in.color, u.textureFactor);
+
+        if (u.tssColor.x == 2u) {
+            c.rgb = c1Tex ? in.color.rgb : a1c.rgb;
+        } else if (u.tssColor.x == 3u) {
+            c.rgb = c2Tex ? in.color.rgb : a2c.rgb;
+        } else if (c1Tex && c2Tex) {
+            c.rgb = in.color.rgb;
+        } else if (c1Tex) {
+            c.rgb = a2c.rgb;
+        } else if (c2Tex) {
+            c.rgb = a1c.rgb;
+        } else {
+            c.rgb = combine_tss_rgb(u.tssColor.x, a1c.rgb, a2c.rgb, texCol, in.color, u.textureFactor);
+        }
+
+        bool a1Tex = ((u.tssAlpha.y & 0x0Fu) == 2u);
+        bool a2Tex = ((u.tssAlpha.z & 0x0Fu) == 2u);
+        float4 a1a = select_tss_arg(u.tssAlpha.y, texCol, in.color, u.textureFactor);
+        float4 a2a = select_tss_arg(u.tssAlpha.z, texCol, in.color, u.textureFactor);
+        if (u.tssAlpha.x == 1u) {
+            c.a = in.color.a;
+        } else if (u.tssAlpha.x == 2u) {
+            c.a = a1Tex ? in.color.a : a1a.a;
+        } else if (u.tssAlpha.x == 3u) {
+            c.a = a2Tex ? in.color.a : a2a.a;
+        } else if (a1Tex && a2Tex) {
+            c.a = in.color.a;
+        } else if (a1Tex) {
+            c.a = a2a.a;
+        } else if (a2Tex) {
+            c.a = a1a.a;
+        } else {
+            c.a = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, in.color.a);
+        }
     }
     if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {
         discard_fragment();
     }
-    if (u.fogParams.x > 0.5) {
-        c.rgb = mix(u.fogColor.rgb, c.rgb, in.fogFactor);
-    }
+    c.rgb = apply_stage_fog(c.rgb, in, u);
     return c;
 }

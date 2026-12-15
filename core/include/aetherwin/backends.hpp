@@ -32,11 +32,24 @@ struct MetalVertex {
     float uv[2] = {0.0f, 0.0f};
 };
 
+struct D3DClearCommand {
+    uint32_t flags = 0;  // bit 0: D3DCLEAR_TARGET(1), bit 1: D3DCLEAR_ZBUFFER(2), bit 2: STENCIL(4)
+    uint32_t argb = 0xFF000000U;
+    float z = 1.0f;
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t width = 640;
+    uint32_t height = 480;
+    uint32_t backbuffer_width = 640;
+    uint32_t backbuffer_height = 480;
+};
+
 struct D3DDrawCommand {
     std::vector<MetalVertex> vertices;
     std::vector<uint16_t> indices;
     D3DPrimitiveKind primitive_type = D3DPrimitiveKind::TriangleList;
     bool is_2d_rhw = true;
+    bool has_texcoord = true;
     BlendMode blend_mode = BlendMode::Opaque;
     bool alpha_blend_enable = false;
     uint32_t src_blend = 5;   // D3DBLEND_SRCALPHA
@@ -45,7 +58,7 @@ struct D3DDrawCommand {
     TextureHandle texture = 0;
     bool alpha_test_enable = false;
     float alpha_ref = 0.0f;
-    uint32_t alpha_func = 7;  // D3DCMP_GREATEREQUAL
+    uint32_t alpha_func = 8;  // D3DCMP_ALWAYS
     uint32_t texture_factor = 0xFFFFFFFFU;
     uint32_t color_op = 4;    // D3DTOP_MODULATE
     uint32_t color_arg1 = 2;  // D3DTA_TEXTURE
@@ -57,14 +70,21 @@ struct D3DDrawCommand {
     uint32_t address_v = 1;   // D3DTADDRESS_WRAP
     bool z_enable = false;
     bool z_write_enable = false;
+    uint32_t z_func = 4;      // D3DCMP_LESSEQUAL
+    uint32_t cull_mode = 3;   // D3DCULL_CCW
     bool fog_enable = false;
     uint32_t fog_color = 0;
     float fog_start = 0.0f;
     float fog_end = 1.0f;
+    uint32_t fog_table_mode = 0;   // D3DFOG_NONE
+    uint32_t fog_vertex_mode = 0;  // D3DFOG_NONE
+    float fog_density = 1.0f;
     uint32_t viewport_x = 0;
     uint32_t viewport_y = 0;
     uint32_t viewport_width = 640;
     uint32_t viewport_height = 480;
+    float viewport_min_z = 0.0f;
+    float viewport_max_z = 1.0f;
     uint32_t backbuffer_width = 640;
     uint32_t backbuffer_height = 480;
     std::array<float, 16> mvp = {
@@ -87,6 +107,7 @@ public:
     virtual void DestroyTexture(TextureHandle handle) = 0;
 
     virtual void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) = 0;
+    virtual void SubmitClear(const D3DClearCommand& cmd) = 0;
     virtual void SubmitDrawCommand(const D3DDrawCommand& cmd) = 0;
     virtual void EndFrameAndPresent() = 0;
 };

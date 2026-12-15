@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -115,6 +116,10 @@ void PollInputIntoQueue(Emulator& emu, User32State& st) {
             bool cur_down = (cur_dik[d] & 0x80) != 0;
             if (prev_down != cur_down) {
                 uint8_t vk = DikToVk(static_cast<uint8_t>(d));
+                char kb[96];
+                std::snprintf(kb, sizeof(kb), "[INPUT][TRACE] Keyboard key=0x%02X(VK=0x%02X) %s",
+                              d, vk, cur_down ? "down" : "up");
+                emu.Log(LogLevel::Info, kb);
                 if (vk != 0) {
                     QueuedMsg m{};
                     m.hwnd = target_hwnd;
@@ -602,11 +607,11 @@ void RegisterUser32(Emulator& emu) {
         auto* inp = emu.InputBackend();
         if (!inp) return false;
         if (vk == 0x01 || vk == 0x02 || vk == 0x04) {
-            MouseState ms{};
-            inp->GetMouseState(ms);
-            if (vk == 0x01) return (ms.buttons & 1U) != 0;
-            if (vk == 0x02) return (ms.buttons & 2U) != 0;
-            if (vk == 0x04) return (ms.buttons & 4U) != 0;
+            auto st = GetU32State(emu);
+            uint32_t btns = st->prev_mouse.buttons;
+            if (vk == 0x01) return (btns & 1U) != 0;
+            if (vk == 0x02) return (btns & 2U) != 0;
+            if (vk == 0x04) return (btns & 4U) != 0;
         }
         uint8_t dik_code = VkToDik(static_cast<uint32_t>(vk));
         if (dik_code == 0) return false;
@@ -622,14 +627,26 @@ void RegisterUser32(Emulator& emu) {
     d.Register("user32.dll", "GetKeyState", CallingConv::Stdcall, 1, [is_vk_down](HleContext& ctx) -> uint64_t {
         return is_vk_down(ctx.GetEmulator(), ctx.ArgI32(0)) ? 0x8000ULL : 0ULL;
     });
-    d.Register("user32.dll", "GetKeyboardState", CallingConv::Stdcall, 1, [is_vk_down](HleContext& ctx) -> uint64_t {
+    d.Register("user32.dll", "GetKeyboardState", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         uint64_t out_ptr = ctx.Arg(0);
         if (!out_ptr) return 0;
-        uint8_t buf[256] = {};
-        for (int vk = 0; vk < 256; ++vk) {
-            if (is_vk_down(ctx.GetEmulator(), vk)) buf[vk] = 0x80;
+        std::array<uint8_t, 256> buf{};
+        if (auto* inp = ctx.GetEmulator().InputBackend()) {
+            uint8_t dik_keys[256] = {};
+            inp->GetKeyboardState(dik_keys);
+            auto st = GetU32State(ctx.GetEmulator());
+            uint32_t btns = st->prev_mouse.buttons;
+            if (btns & 1U) buf[0x01] = 0x80;
+            if (btns & 2U) buf[0x02] = 0x80;
+            if (btns & 4U) buf[0x04] = 0x80;
+            for (int vk = 1; vk < 256; ++vk) {
+                uint8_t d = VkToDik(static_cast<uint32_t>(vk));
+                if (d != 0 && (dik_keys[d] & 0x80U) != 0) {
+                    buf[static_cast<size_t>(vk)] = 0x80;
+                }
+            }
         }
-        ctx.Memory().WriteBytes(out_ptr, buf, 256);
+        ctx.Memory().WriteBytes(out_ptr, buf.data(), buf.size());
         return 1;
     });
     d.Register("user32.dll", "GetCursorPos", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {

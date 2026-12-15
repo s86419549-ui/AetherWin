@@ -32,6 +32,7 @@ public:
     void DestroyTexture(TextureHandle handle) override;
 
     void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) override;
+    void SubmitClear(const D3DClearCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void EndFrameAndPresent() override;
 
@@ -40,8 +41,12 @@ public:
     uint32_t FramebufferPresentCount() const noexcept { return fb_present_count_; }
     uint32_t PresentCount() const noexcept { return present_count_; }
     uint32_t TotalDrawCount() const noexcept { return static_cast<uint32_t>(draw_commands_.size()); }
+    uint32_t LastBeginClearFlags() const noexcept { return last_begin_clear_flags_; }
+    uint32_t LastBeginClearArgb() const noexcept { return last_begin_clear_argb_; }
+    float LastBeginClearZ() const noexcept { return last_begin_clear_z_; }
     const std::vector<uint8_t>& LastFramebuffer() const noexcept { return last_framebuffer_; }
     const std::vector<std::vector<uint8_t>>& FramebufferHistory() const noexcept { return fb_history_; }
+    const std::vector<D3DClearCommand>& ClearCommands() const noexcept { return clear_commands_; }
     const std::vector<D3DDrawCommand>& DrawCommands() const noexcept { return draw_commands_; }
     const std::unordered_map<TextureHandle, HeadlessTexture>& Textures() const noexcept { return textures_; }
 
@@ -55,8 +60,12 @@ private:
     uint32_t fb_present_count_ = 0;
     uint32_t present_count_ = 0;
     uint32_t next_tex_handle_ = 1;
+    uint32_t last_begin_clear_flags_ = 0;
+    uint32_t last_begin_clear_argb_ = 0xFF000000U;
+    float last_begin_clear_z_ = 1.0f;
     std::vector<uint8_t> last_framebuffer_;
     std::vector<std::vector<uint8_t>> fb_history_;
+    std::vector<D3DClearCommand> clear_commands_;
     std::vector<D3DDrawCommand> draw_commands_;
     std::unordered_map<TextureHandle, HeadlessTexture> textures_;
 };

@@ -359,8 +359,26 @@ uint64_t CreateDevice9Com(Emulator& emu, uint64_t parent_d3d9, uint32_t adapter,
     }};
     m[43] = {"Clear", 7, [](HleContext& ctx) -> uint64_t {
         auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0));
-        if (dev) dev->Clear(static_cast<uint32_t>(ctx.Arg(3)), static_cast<uint32_t>(ctx.Arg(4)),
-                            ctx.ArgF32(5), static_cast<uint32_t>(ctx.Arg(1)));
+        if (dev) {
+            uint32_t count = static_cast<uint32_t>(ctx.Arg(1));
+            uint64_t p_rects = ctx.Arg(2);
+            std::vector<D3DRect> rects;
+            if (count > 0 && p_rects != 0) {
+                uint32_t safe_cnt = std::min<uint32_t>(count, 64);
+                rects.reserve(safe_cnt);
+                for (uint32_t i = 0; i < safe_cnt; ++i) {
+                    uint64_t r = p_rects + static_cast<uint64_t>(i) * 16;
+                    D3DRect dr{};
+                    dr.x1 = static_cast<int32_t>(ctx.Memory().ReadU32(r + 0));
+                    dr.y1 = static_cast<int32_t>(ctx.Memory().ReadU32(r + 4));
+                    dr.x2 = static_cast<int32_t>(ctx.Memory().ReadU32(r + 8));
+                    dr.y2 = static_cast<int32_t>(ctx.Memory().ReadU32(r + 12));
+                    rects.push_back(dr);
+                }
+            }
+            dev->Clear(static_cast<uint32_t>(ctx.Arg(3)), static_cast<uint32_t>(ctx.Arg(4)),
+                       ctx.ArgF32(5), rects);
+        }
         return 0;
     }};
     m[44] = {"SetTransform", 3, [](HleContext& ctx) -> uint64_t {

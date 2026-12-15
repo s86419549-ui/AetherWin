@@ -1,5 +1,6 @@
 import SwiftUI
 import MetalKit
+import UIKit
 
 enum ScreenAspectMode: String, CaseIterable, Identifiable {
     case aspect4x3 = "4:3"
@@ -22,11 +23,281 @@ private struct MetalGameView: UIViewRepresentable {
     func updateUIView(_ uiView: MTKView, context: Context) {}
 }
 
+private final class VirtualPadUIView: UIView {
+    var runner: AetherWinRunner?
+    var touchMode: TouchMode = .stgRelativeDrag
+    var controllerMode: ControllerMode = .keyboardMap
+    var deadzone: Double = 0.15
+    var padOpacity: Double = 0.55
+
+    private let bgLayer = CAShapeLayer()
+    private let titleLabel = UILabel()
+    private var activeTouch: UITouch?
+    private var anchorPoint: CGPoint = .zero
+    private var lastPoint: CGPoint = .zero
+    private var sentLeft = false
+    private var sentRight = false
+    private var sentUp = false
+    private var sentDown = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+        layer.addSublayer(bgLayer)
+        titleLabel.font = UIFont.systemFont(ofSize: 11, weight: .regular)
+        titleLabel.textAlignment = .center
+        titleLabel.isUserInteractionEnabled = false
+        addSubview(titleLabel)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let path = UIBezierPath(roundedRect: bounds, cornerRadius: 16)
+        bgLayer.path = path.cgPath
+        bgLayer.fillColor = UIColor.white.withAlphaComponent(0.06 * padOpacity).cgColor
+        bgLayer.strokeColor = UIColor.white.withAlphaComponent(0.18 * padOpacity).cgColor
+        bgLayer.lineWidth = 1.0
+        titleLabel.frame = bounds
+    }
+
+    func updateAppearance() {
+        titleLabel.text = touchMode.displayName
+        titleLabel.textColor = UIColor.white.withAlphaComponent(0.45)
+        setNeedsLayout()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            resetTouch()
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard activeTouch == nil, let t = touches.first else { return }
+        activeTouch = t
+        let loc = t.location(in: self)
+        anchorPoint = (touchMode == .virtualGamepad) ? CGPoint(x: bounds.midX, y: bounds.midY) : loc
+        lastPoint = loc
+        if touchMode == .virtualGamepad {
+            handleDirectional(loc: loc)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        let loc = t.location(in: self)
+        if !bounds.insetBy(dx: -24, dy: -24).contains(loc) {
+            resetTouch()
+            return
+        }
+        if touchMode == .virtualTrackpad {
+            runner?.sendTouchDeltaX(Float(loc.x - lastPoint.x), deltaY: Float(loc.y - lastPoint.y))
+            lastPoint = loc
+        } else {
+            handleDirectional(loc: loc)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        resetTouch()
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let t = activeTouch, touches.contains(t) {
+            resetTouch()
+        } else if activeTouch != nil {
+            resetTouch()
+        }
+    }
+
+    private func handleDirectional(loc: CGPoint) {
+        let radius: CGFloat = 48.0
+        let rawX = max(-1.0, min(1.0, (loc.x - anchorPoint.x) / radius))
+        let rawY = max(-1.0, min(1.0, (loc.y - anchorPoint.y) / radius))
+        let dz = max(deadzone, 0.15)
+        let fx = abs(rawX) < dz ? 0.0 : rawX
+        let fy = abs(rawY) < dz ? 0.0 : rawY
+
+        if touchMode == .virtualGamepad && controllerMode == .xinputGamepad {
+            runner?.sendVirtualGamepadLeftStickX(Float(fx), y: Float(-fy))
+        }
+        sendDirectionStates(left: fx < 0.0, right: fx > 0.0, up: fy < 0.0, down: fy > 0.0)
+    }
+
+    private func sendDirectionStates(left: Bool, right: Bool, up: Bool, down: Bool) {
+        if sentLeft != left { sentLeft = left; runner?.sendVirtualKey(0xCB, pressed: left) }
+        if sentRight != right { sentRight = right; runner?.sendVirtualKey(0xCD, pressed: right) }
+        if sentUp != up { sentUp = up; runner?.sendVirtualKey(0xC8, pressed: up) }
+        if sentDown != down { sentDown = down; runner?.sendVirtualKey(0xD0, pressed: down) }
+    }
+
+    private func resetTouch() {
+        activeTouch = nil
+        runner?.sendVirtualGamepadLeftStickX(0.0, y: 0.0)
+        sendDirectionStates(left: false, right: false, up: false, down: false)
+    }
+}
+
+private struct VirtualTouchPadRepresentable: UIViewRepresentable {
+    let runner: AetherWinRunner
+    let touchMode: TouchMode
+    let controllerMode: ControllerMode
+    let deadzone: Double
+    let opacity: Double
+
+    func makeUIView(context: Context) -> VirtualPadUIView {
+        let v = VirtualPadUIView()
+        v.runner = runner
+        v.touchMode = touchMode
+        v.controllerMode = controllerMode
+        v.deadzone = deadzone
+        v.padOpacity = opacity
+        v.updateAppearance()
+        return v
+    }
+
+    func updateUIView(_ uiView: VirtualPadUIView, context: Context) {
+        uiView.runner = runner
+        uiView.touchMode = touchMode
+        uiView.controllerMode = controllerMode
+        uiView.deadzone = deadzone
+        uiView.padOpacity = opacity
+        uiView.updateAppearance()
+    }
+}
+
+private final class VirtualKeyButtonUIView: UIView {
+    var runner: AetherWinRunner?
+    var titleText: String = ""
+    var dikCode: UInt8 = 0
+    var baseColor: UIColor = .gray
+    var useMouseLeft: Bool = false
+
+    private let circleLayer = CAShapeLayer()
+    private let label = UILabel()
+    private var activeTouch: UITouch?
+    private var isPressed = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isMultipleTouchEnabled = true
+        backgroundColor = .clear
+        layer.addSublayer(circleLayer)
+        label.font = UIFont.boldSystemFont(ofSize: 17)
+        label.textColor = .white
+        label.textAlignment = .center
+        label.isUserInteractionEnabled = false
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let path = UIBezierPath(ovalIn: bounds)
+        circleLayer.path = path.cgPath
+        circleLayer.fillColor = baseColor.withAlphaComponent(isPressed ? 0.85 : 0.55).cgColor
+        circleLayer.strokeColor = UIColor.white.withAlphaComponent(0.4).cgColor
+        circleLayer.lineWidth = 1.5
+        label.frame = bounds
+    }
+
+    func updateAppearance() {
+        label.text = titleText
+        setNeedsLayout()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            setPressed(false)
+            activeTouch = nil
+        }
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard activeTouch == nil, let t = touches.first else { return }
+        activeTouch = t
+        setPressed(true)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        let loc = t.location(in: self)
+        if !bounds.insetBy(dx: -16, dy: -16).contains(loc) {
+            activeTouch = nil
+            setPressed(false)
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let t = activeTouch, touches.contains(t) else { return }
+        activeTouch = nil
+        setPressed(false)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if activeTouch != nil {
+            activeTouch = nil
+            setPressed(false)
+        }
+    }
+
+    private func setPressed(_ pressed: Bool) {
+        guard isPressed != pressed else { return }
+        isPressed = pressed
+        if useMouseLeft {
+            runner?.sendVirtualMouseButton(0, pressed: pressed)
+        } else {
+            runner?.sendVirtualKey(dikCode, pressed: pressed)
+        }
+        setNeedsLayout()
+    }
+}
+
+private struct VirtualKeyButtonRepresentable: UIViewRepresentable {
+    let runner: AetherWinRunner
+    let title: String
+    let dik: UInt8
+    let color: UIColor
+    let useMouseLeft: Bool
+
+    func makeUIView(context: Context) -> VirtualKeyButtonUIView {
+        let v = VirtualKeyButtonUIView()
+        v.runner = runner
+        v.titleText = title
+        v.dikCode = dik
+        v.baseColor = color
+        v.useMouseLeft = useMouseLeft
+        v.updateAppearance()
+        return v
+    }
+
+    func updateUIView(_ uiView: VirtualKeyButtonUIView, context: Context) {
+        uiView.runner = runner
+        uiView.titleText = title
+        uiView.dikCode = dik
+        uiView.baseColor = color
+        uiView.useMouseLeft = useMouseLeft
+        uiView.updateAppearance()
+    }
+}
+
 struct GameScreenView: View {
     let gameName: String
     let exeURL: URL
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var runner = AetherWinRunner()
     @State private var profile: InputProfile
     @State private var aspectMode: ScreenAspectMode = .aspect4x3
@@ -39,7 +310,6 @@ struct GameScreenView: View {
     @State private var logLines: [String] = []
     @State private var errorMessage: String?
     @State private var hasPhysicalController: Bool = false
-    @State private var lastDragLocation: CGPoint?
 
     private let fpsTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -88,8 +358,29 @@ struct GameScreenView: View {
         .statusBarHidden(true)
         .onAppear { startEmulation() }
         .onDisappear {
+            runner.releaseAllInputs()
             runner.stop()
             SessionLogger.shared.endSession()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase != .active {
+                runner.releaseAllInputs()
+            }
+        }
+        .onChange(of: showLogs) { _, visible in
+            if visible { runner.releaseAllInputs() }
+        }
+        .onChange(of: showSettings) { _, visible in
+            if visible { runner.releaseAllInputs() }
+        }
+        .onChange(of: showLogViewerSheet) { _, visible in
+            if visible { runner.releaseAllInputs() }
+        }
+        .onChange(of: isPaused) { _, paused in
+            if paused { runner.releaseAllInputs() }
+        }
+        .onChange(of: shouldShowVirtualPad) { _, shown in
+            if !shown { runner.releaseAllInputs() }
         }
         .onReceive(fpsTimer) { _ in
             fpsText = String(format: "%.1f FPS", runner.currentFPS)
@@ -177,7 +468,12 @@ struct GameScreenView: View {
 
             Button {
                 isPaused.toggle()
-                if isPaused { runner.pause() } else { runner.start() }
+                if isPaused {
+                    runner.releaseAllInputs()
+                    runner.pause()
+                } else {
+                    runner.start()
+                }
             } label: {
                 Image(systemName: isPaused ? "play.fill" : "pause.fill")
                     .padding(6)
@@ -185,6 +481,7 @@ struct GameScreenView: View {
             }
 
             Button {
+                runner.releaseAllInputs()
                 runner.stop()
                 dismiss()
             } label: {
@@ -236,48 +533,24 @@ struct GameScreenView: View {
     private var virtualControlsOverlay: some View {
         HStack {
             // Left region: STG drag / D-Pad / Trackpad
-            ZStack {
-                RoundedRectangle(cornerRadius: 16)
-                    .fill(Color.white.opacity(0.06 * profile.virtualPadOpacity))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16)
-                            .stroke(Color.white.opacity(0.18 * profile.virtualPadOpacity), lineWidth: 1)
-                    )
-                Text(profile.touchMode.displayName)
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.45))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { val in
-                        if profile.touchMode == .virtualTrackpad {
-                            if let prev = lastDragLocation {
-                                runner.sendTouchDeltaX(Float(val.location.x - prev.x),
-                                                       deltaY: Float(val.location.y - prev.y))
-                            }
-                            lastDragLocation = val.location
-                        } else {
-                            let dx = val.translation.width
-                            let dy = val.translation.height
-                            updateDirectionalKeys(dx: dx, dy: dy)
-                        }
-                    }
-                    .onEnded { _ in
-                        lastDragLocation = nil
-                        clearDirectionalKeys()
-                    }
+            VirtualTouchPadRepresentable(
+                runner: runner,
+                touchMode: profile.touchMode,
+                controllerMode: profile.controllerMode,
+                deadzone: profile.deadzone,
+                opacity: profile.virtualPadOpacity
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             // Right region: Action buttons
             VStack(spacing: 12) {
                 HStack(spacing: 12) {
-                    virtualKeyButton(title: "ESC", dik: 0x01, color: .gray)
-                    virtualKeyButton(title: "SLOW", dik: 0x2A, color: .blue)
+                    virtualKeyButton(title: "ESC", dik: 0x01, color: .systemGray)
+                    virtualKeyButton(title: "SLOW", dik: 0x2A, color: .systemBlue)
                 }
                 HStack(spacing: 12) {
-                    virtualKeyButton(title: "X", dik: 0x2D, color: .orange)
-                    virtualKeyButton(title: "Z", dik: 0x2C, color: .red)
+                    virtualKeyButton(title: "X", dik: 0x2D, color: .systemOrange)
+                    virtualKeyButton(title: "Z", dik: 0x2C, color: .systemRed)
                 }
             }
             .padding(12)
@@ -286,45 +559,15 @@ struct GameScreenView: View {
         .padding(8)
     }
 
-    private func virtualKeyButton(title: String, dik: UInt8, color: Color) -> some View {
-        Text(title)
-            .font(.headline.bold())
-            .foregroundStyle(.white)
-            .frame(width: 64, height: 64)
-            .background(color.opacity(0.55), in: Circle())
-            .overlay(Circle().stroke(Color.white.opacity(0.4), lineWidth: 1.5))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        if profile.touchMode == .virtualTrackpad && dik == 0x2C {
-                            runner.sendVirtualMouseButton(0, pressed: true)
-                        } else {
-                            runner.sendVirtualKey(dik, pressed: true)
-                        }
-                    }
-                    .onEnded { _ in
-                        if profile.touchMode == .virtualTrackpad && dik == 0x2C {
-                            runner.sendVirtualMouseButton(0, pressed: false)
-                        } else {
-                            runner.sendVirtualKey(dik, pressed: false)
-                        }
-                    }
-            )
-    }
-
-    private func updateDirectionalKeys(dx: CGFloat, dy: CGFloat) {
-        let threshold: CGFloat = 12
-        runner.sendVirtualKey(0xCB, pressed: dx < -threshold)  // LEFT
-        runner.sendVirtualKey(0xCD, pressed: dx > threshold)   // RIGHT
-        runner.sendVirtualKey(0xC8, pressed: dy < -threshold)  // UP
-        runner.sendVirtualKey(0xD0, pressed: dy > threshold)   // DOWN
-    }
-
-    private func clearDirectionalKeys() {
-        runner.sendVirtualKey(0xCB, pressed: false)
-        runner.sendVirtualKey(0xCD, pressed: false)
-        runner.sendVirtualKey(0xC8, pressed: false)
-        runner.sendVirtualKey(0xD0, pressed: false)
+    private func virtualKeyButton(title: String, dik: UInt8, color: UIColor) -> some View {
+        VirtualKeyButtonRepresentable(
+            runner: runner,
+            title: title,
+            dik: dik,
+            color: color,
+            useMouseLeft: (profile.touchMode == .virtualTrackpad && dik == 0x2C)
+        )
+        .frame(width: 64, height: 64)
     }
 
     private func startEmulation() {

@@ -80,4 +80,10 @@ if (Test-Path "$fixturesDir\fpu_d3d8_fix_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\fpu_d3d8_fix_test_x86.exe`" /Fo:`"$OutDir\fpu_d3d8_fix_test_x86.obj`" `"$fixturesDir\fpu_d3d8_fix_test.c`" kernel32.lib"
 }
 
+# D3D8 3D/Clear/Fog/TSS & Input Neutral/Trace regression test x86 (/MT)
+if (Test-Path "$fixturesDir\d3d8_3d_input_test.c") {
+    Write-Output "Building d3d8_3d_input_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_3d_input_test_x86.exe`" /Fo:`"$OutDir\d3d8_3d_input_test_x86.obj`" `"$fixturesDir\d3d8_3d_input_test.c`" kernel32.lib user32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

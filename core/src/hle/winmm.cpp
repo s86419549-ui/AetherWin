@@ -1,14 +1,37 @@
 #include "aetherwin/hle/winmm.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 
 #include "aetherwin/emulator.hpp"
 
 namespace aetherwin::hle {
 
 namespace {
+
+constexpr float kStickDeadzone = 0.15f;
+
+struct WinmmJoyTraceState {
+    std::array<bool, 4> logged{};
+    std::array<uint32_t, 4> last_x{};
+    std::array<uint32_t, 4> last_y{};
+    std::array<uint32_t, 4> last_z{};
+    std::array<uint32_t, 4> last_pov{};
+    std::array<uint32_t, 4> last_btns{};
+};
+
+std::shared_ptr<WinmmJoyTraceState> GetJoyTraceState(Emulator& emu) {
+    auto st = emu.GetStateObject<WinmmJoyTraceState>("winmm_joy_trace");
+    if (!st) {
+        st = std::make_shared<WinmmJoyTraceState>();
+        emu.SetStateObject("winmm_joy_trace", st);
+    }
+    return st;
+}
 
 uint32_t MapXInputToJoyButtons(uint32_t xb) {
     uint32_t jb = 0;
@@ -40,8 +63,19 @@ uint32_t MapDpadToPov(uint32_t xb) {
 }
 
 uint32_t FloatAxisToU16(float v) {
+    if (std::fabs(v) < kStickDeadzone) {
+        return 32767U;
+    }
     float clamped = std::clamp(v, -1.0f, 1.0f);
-    return static_cast<uint32_t>(std::lround((clamped + 1.0f) * 0.5f * 65535.0f));
+    return static_cast<uint32_t>(std::lround((clamped + 1.0f) * 0.5 * 65535.0));
+}
+
+uint32_t TriggerToU16Neutral(float t) {
+    if (t < 0.05f) {
+        return 32767U;
+    }
+    float clamped = std::clamp(t, 0.0f, 1.0f);
+    return static_cast<uint32_t>(std::lround(32767.0 + clamped * 32768.0));
 }
 
 }  // namespace
@@ -79,14 +113,16 @@ void RegisterWinmm(Emulator& emu) {
 
     d.Register("winmm.dll", "joyGetNumDevs", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
         auto* inp = ctx.GetEmulator().InputBackend();
-        uint32_t cnt = inp ? inp->GetGamepadCount() : 1;
-        return std::max<uint32_t>(cnt, 1);
+        return inp ? inp->GetGamepadCount() : 0U;
     });
 
     d.Register("winmm.dll", "joyGetDevCapsA", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint32_t joy_id = static_cast<uint32_t>(ctx.Arg(0));
         uint64_t pjc = ctx.Arg(1);
         uint32_t cbjc = static_cast<uint32_t>(ctx.Arg(2));
         if (!pjc || cbjc < 404) return 165;  // MMSYSERR_INVALPARAM
+        auto* inp = ctx.GetEmulator().InputBackend();
+        if (!inp || joy_id >= inp->GetGamepadCount()) return 167;  // JOYERR_UNPLUGGED
         ctx.Memory().ZeroFill(pjc, cbjc);
         ctx.Memory().WriteU16(pjc + 0, 0x045EU);  // wMid
         ctx.Memory().WriteU16(pjc + 2, 0x028EU);  // wPid
@@ -108,9 +144,12 @@ void RegisterWinmm(Emulator& emu) {
     });
 
     d.Register("winmm.dll", "joyGetDevCapsW", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
+        uint32_t joy_id = static_cast<uint32_t>(ctx.Arg(0));
         uint64_t pjc = ctx.Arg(1);
         uint32_t cbjc = static_cast<uint32_t>(ctx.Arg(2));
         if (!pjc || cbjc < 404) return 165;
+        auto* inp = ctx.GetEmulator().InputBackend();
+        if (!inp || joy_id >= inp->GetGamepadCount()) return 167;  // JOYERR_UNPLUGGED
         ctx.Memory().ZeroFill(pjc, cbjc);
         ctx.Memory().WriteU16(pjc + 0, 0x045EU);
         ctx.Memory().WriteU16(pjc + 2, 0x028EU);
@@ -134,7 +173,7 @@ void RegisterWinmm(Emulator& emu) {
         }
         ctx.Memory().WriteU32(pji + 0, FloatAxisToU16(gp.left_x));
         ctx.Memory().WriteU32(pji + 4, FloatAxisToU16(-gp.left_y));
-        ctx.Memory().WriteU32(pji + 8, 32767);
+        ctx.Memory().WriteU32(pji + 8, 32767U);
         ctx.Memory().WriteU32(pji + 12, MapXInputToJoyButtons(gp.buttons));
         return 0;
     });
@@ -150,16 +189,41 @@ void RegisterWinmm(Emulator& emu) {
         }
         // JOYINFOEX: dwSize(0), dwFlags(4), dwXpos(8), dwYpos(12), dwZpos(16),
         // dwRpos(20), dwUpos(24), dwVpos(28), dwButtons(32), dwButtonNumber(36), dwPOV(40)
+        uint32_t x = FloatAxisToU16(gp.left_x);
+        uint32_t y = FloatAxisToU16(-gp.left_y);
+        uint32_t z = TriggerToU16Neutral(gp.left_trigger);
+        uint32_t r = FloatAxisToU16(gp.right_x);
+        uint32_t u = FloatAxisToU16(-gp.right_y);
+        uint32_t v = TriggerToU16Neutral(gp.right_trigger);
         uint32_t btns = MapXInputToJoyButtons(gp.buttons);
-        ctx.Memory().WriteU32(pji + 8, FloatAxisToU16(gp.left_x));
-        ctx.Memory().WriteU32(pji + 12, FloatAxisToU16(-gp.left_y));
-        ctx.Memory().WriteU32(pji + 16, static_cast<uint32_t>(gp.left_trigger * 65535.0f));
-        ctx.Memory().WriteU32(pji + 20, FloatAxisToU16(gp.right_x));
-        ctx.Memory().WriteU32(pji + 24, FloatAxisToU16(-gp.right_y));
-        ctx.Memory().WriteU32(pji + 28, static_cast<uint32_t>(gp.right_trigger * 65535.0f));
+        uint32_t pov = MapDpadToPov(gp.buttons);
+        ctx.Memory().WriteU32(pji + 8, x);
+        ctx.Memory().WriteU32(pji + 12, y);
+        ctx.Memory().WriteU32(pji + 16, z);
+        ctx.Memory().WriteU32(pji + 20, r);
+        ctx.Memory().WriteU32(pji + 24, u);
+        ctx.Memory().WriteU32(pji + 28, v);
         ctx.Memory().WriteU32(pji + 32, btns);
         ctx.Memory().WriteU32(pji + 36, 0);
-        ctx.Memory().WriteU32(pji + 40, MapDpadToPov(gp.buttons));
+        ctx.Memory().WriteU32(pji + 40, pov);
+
+        if (joy_id < 4) {
+            auto st = GetJoyTraceState(ctx.GetEmulator());
+            if (!st->logged[joy_id] || st->last_x[joy_id] != x || st->last_y[joy_id] != y ||
+                st->last_z[joy_id] != z || st->last_pov[joy_id] != pov || st->last_btns[joy_id] != btns) {
+                st->logged[joy_id] = true;
+                st->last_x[joy_id] = x;
+                st->last_y[joy_id] = y;
+                st->last_z[joy_id] = z;
+                st->last_pov[joy_id] = pov;
+                st->last_btns[joy_id] = btns;
+                char buf[160];
+                std::snprintf(buf, sizeof(buf),
+                              "[INPUT][TRACE] joyGetPosEx[%u] x=%u y=%u z=%u pov=%u btns=0x%X",
+                              joy_id, x, y, z, pov, btns);
+                ctx.GetEmulator().Log(LogLevel::Info, buf);
+            }
+        }
         return 0;
     });
 }

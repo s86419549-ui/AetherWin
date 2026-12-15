@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.3] - 2026-12-15
+
+### Fixed
+- **Stage 1 3D 描画・クリア・フォグ・未バインドテクスチャ修正（D3D8/D3D9 → Metal）**:
+  - `IDirect3DDevice8::Clear`（Slot 36）/ `IDirect3DDevice9::Clear`（Slot 43）で矩形配列（`pRects`）およびビューポートクリップ領域を処理し、`SubmitClear` 命令として `MetalRenderBackend` へ転送（かつバックバッファキャッシュ領域も同期クリア）することで、サブビューポート／矩形指定クリア時に前画面の残像が消えない不具合を解消。
+  - `MetalRenderBackend` で `MTKView` の `depthStencilPixelFormat = MTLPixelFormatDepth32Float` を有効化し、`MTLDepthStencilState`（`ZENABLE` / `ZWRITEENABLE` / `ZFUNC`）と `MTLCullMode`（`D3DRS_CULLMODE` + 時計回り表面判定）、さらに非 RHW 3D 描画時のビューポート連動 `MTLScissorRect` を適用。
+  - `Shaders.metal` で `D3DRS_FOGTABLEMODE` / `D3DRS_FOGVERTEXMODE` / `D3DRS_FOGDENSITY`（`LINEAR` / `EXP` / `EXP2`、遠近透視時は `pos.w`、正射影時は深度）を実装し、`fogTableMode == 0 && fogVertexMode == 0` 時に誤って白/灰色フォグがかかる問題を修正。
+  - `D3DFVF_TEX1` を含まない FVF 描画でバインド済みテクスチャを解除（`texture = 0`）し、`fs_untextured` で `D3DTA_TEXTURE` 参照時に偽の白 `(1,1,1)` テクスチャを合成しないよう修正（`D3DTA_DIFFUSE` / `D3DTA_TFACTOR` の評価に対応）。また `CreateTexture` 時の GPU テクスチャメモリをゼロ初期化。
+  - 3D 非 RHW 描画の初回 3 フレーム向け `[D3D][TRACE]`（行列・ビューポート・Z/Cull・Fog・TSS0・クリップ座標）および `IDirect3DDevice8::GetTexture`（Slot 60）を追加。
+- **ゴースト入力・押しっぱなし修正（Win32 入力 HLE + iOS 仮想パッド）**:
+  - `dinput8.cpp` で `DIJOYSTATE` 全 6 軸（`lX..lRz`）・スライダー・全 4 POV（`0xFFFFFFFF` ニュートラル）に `DIPROP_RANGE`（デフォルト `0..65535` → 中央 `32767`、`-1000..1000` → `0`）と `DIPROP_DEADZONE` を軸別適用し、`EnumObjects` および `EnumDevices` の未接続時 0 件応答を実装。
+  - `winmm.cpp`（`joyGetNumDevs` / `joyGetDevCapsA/W` / `joyGetPos` / `joyGetPosEx`）で未接続時の `JOYERR_UNPLUGGED` 応答、トリガ／Z 軸ニュートラル `32767` 返却、および `0.15` デッドゾーンを適用。`xinput.cpp` の未接続/ニュートラル処理および `user32.cpp!GetKeyboardState` のバッファゼロクリア＋単一取得を修正。
+  - `IOSInputBackend` で `keyboard_map_mode_` 時／仮想パッド未使用時のダミージョイスティック報告を抑止、`0.15` 最小デッドゾーン、`GCKeyboard` / `GCController` 切断時クリア、`ReleaseAll()` を実装。
+  - `GameScreenView.swift` の仮想パッド／ボタンを UIKit マルチタッチ `UIView`（`touchesCancelled`・領域外ドラッグ離脱・`scenePhase` 非アクティブ／ポーズ／ログ・設定オーバーレイ表示時の `releaseAllInputs()` 呼び出し）へ刷新。
+  - 状態変化時のみ出力する `[INPUT][TRACE]` ログおよび `LogViewerView` の `INPUT` フィルタカテゴリを追加。
+
+### Added
+- **テスト追加**: `tests/fixtures/d3d8_3d_input_test.c` および `aetherwin_d3d8_3d_input` スイート（D3D8 3D 行列・サブ矩形クリア・Z/Cull・フォグ・TSS・非テクスチャ FVF・`dinput8` / `winmm` / `xinput` / `user32` ニュートラル値と `[INPUT][TRACE]` 状態変化限定ログ検証）を追加（`ctest` **9/9 PASS**）。
+
 ## [v0.4.2] - 2026-12-15
 
 ### Fixed

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -22,6 +23,9 @@ public:
     bool GetGamepadState(uint32_t index, GamepadState& out) override;
     void SetVibration(uint32_t index, float left_motor, float right_motor) override;
 
+    void SetLogCallback(std::function<void(const std::string&)> cb);
+    void ReleaseAll();
+
     void ApplyProfileJSON(const std::string& json_str);
     void SetVirtualKey(uint8_t dik_code, bool pressed);
     void AddTouchDelta(float dx, float dy);
@@ -34,6 +38,8 @@ public:
     static bool IsPhysicalMouseConnected();
 
 private:
+    void EmitTrace(const std::function<void(const std::string&)>& cb, const std::string& msg) const;
+
     struct Impl;
     Impl *impl_ = nullptr;
     std::mutex mu_;
@@ -44,13 +50,17 @@ private:
     uint32_t virtual_gamepad_buttons_ = 0;
     float virtual_lx_ = 0.0f;
     float virtual_ly_ = 0.0f;
+    float last_traced_lx_ = 0.0f;
+    float last_traced_ly_ = 0.0f;
 
-    float deadzone_ = 0.18f;
+    float deadzone_ = 0.15f;
     bool haptics_enabled_ = true;
     bool keyboard_map_mode_ = true;
+    bool virtual_gamepad_active_ = false;
     std::unordered_map<std::string, uint8_t> button_bindings_;
     std::vector<uint8_t> turbo_diks_;
     uint32_t poll_tick_ = 0;
+    std::function<void(const std::string&)> log_cb_;
 };
 
 }  // namespace aetherwin

@@ -47,15 +47,27 @@ constexpr uint32_t kD3dRsZWriteEnable = 14;
 constexpr uint32_t kD3dRsAlphaTestEnable = 15;
 constexpr uint32_t kD3dRsSrcBlend = 19;
 constexpr uint32_t kD3dRsDestBlend = 20;
+constexpr uint32_t kD3dRsCullMode = 22;
+constexpr uint32_t kD3dRsZFunc = 23;
 constexpr uint32_t kD3dRsAlphaRef = 24;
 constexpr uint32_t kD3dRsAlphaFunc = 25;
 constexpr uint32_t kD3dRsAlphaBlendEnable = 27;
 constexpr uint32_t kD3dRsFogEnable = 28;
 constexpr uint32_t kD3dRsFogColor = 34;
+constexpr uint32_t kD3dRsFogTableMode = 35;
 constexpr uint32_t kD3dRsFogStart = 36;
 constexpr uint32_t kD3dRsFogEnd = 37;
+constexpr uint32_t kD3dRsFogDensity = 38;
 constexpr uint32_t kD3dRsTextureFactor = 60;
+constexpr uint32_t kD3dRsFogVertexMode = 140;
 constexpr uint32_t kD3dRsBlendOp = 171;
+
+struct D3DRect {
+    int32_t x1 = 0;
+    int32_t y1 = 0;
+    int32_t x2 = 0;
+    int32_t y2 = 0;
+};
 
 // D3DTEXTURESTAGESTATETYPE constants
 constexpr uint32_t kD3dTssColorOp = 1;
@@ -74,6 +86,7 @@ struct D3DTextureImpl {
     uint32_t pitch = 0;
     uint64_t guest_lock_buf = 0;
     uint64_t owner_device_com = 0;
+    uint64_t com_handle = 0;
     TextureHandle backend_handle = 0;
     bool locked = false;
     std::vector<uint8_t> rgba_cache;
@@ -163,7 +176,7 @@ public:
     void TraceFirstTexturedFrame(const std::string& detail);
     void TraceFirstUntexturedFrame(const std::string& detail);
 
-    void Clear(uint32_t flags, uint32_t argb, float z, uint32_t rect_count = 0);
+    void Clear(uint32_t flags, uint32_t argb, float z, const std::vector<D3DRect>& rects = {});
     void BeginScene();
     void EndScene();
     void Present();
@@ -187,14 +200,16 @@ public:
                                                uint8_t* dst, uint32_t dst_pitch);
     static void ScreenToMetalNdc(float x, float y, uint32_t width, uint32_t height,
                                  float& out_ndc_x, float& out_ndc_y);
+    static void TransformPoint3D(const std::array<float, 16>& mvp, float x, float y, float z, float out[4]);
 
 private:
     BlendMode ResolveBlendMode() const;
     std::array<float, 16> ComputeMvp() const;
     void PopulateCommonDrawState(D3DDrawCommand& cmd) const;
     void EmitBackbufferQuadIfNeeded();
+    void Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const char* api_name, uint32_t fvf, uint32_t prim_count);
     void ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, uint32_t stride,
-                       std::vector<MetalVertex>& out_verts, bool& out_is_rhw) const;
+                       std::vector<MetalVertex>& out_verts, bool& out_is_rhw, bool& out_has_texcoord) const;
     void ExpandTrianglesIfNeeded(uint32_t prim_type, const std::vector<MetalVertex>& verts,
                                  const std::vector<uint16_t>& raw_indices,
                                  D3DDrawCommand& out_cmd) const;
@@ -231,6 +246,10 @@ private:
     uint32_t frame_trace_lines_ = 0;
     bool untex_trace_done_ = false;
     uint32_t untex_trace_lines_ = 0;
+    uint32_t trace_3d_frames_remaining_ = 3;
+    bool trace_3d_active_this_frame_ = false;
+    bool trace_3d_matrices_logged_this_frame_ = false;
+    uint32_t trace_3d_lines_ = 0;
 
     std::unordered_map<uint32_t, uint32_t> render_states_;
     std::array<std::unordered_map<uint32_t, uint32_t>, 8> tss_states_{};
