@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.5] - 2026-12-15
+
+### Fixed
+- **1面 3D 背景の破損修正（D3D8/9 → Metal）**:
+  - `D3DTS_TEXTURE0`〜`TEXTURE7` の 4×4 テクスチャ変換行列および `D3DTSS_TEXTURETRANSFORMFLAGS`（`D3DTTFF_DISABLE` / `COUNT1` / `COUNT2` / `COUNT3` / `COUNT4` / `D3DTTFF_PROJECTED`）を D3D8/9 ステートとして保持し、`MetalRenderBackend` の `FrameUniforms` 経由で `vs_3d_mvp` / `fs_textured` シェーダーへ適用（`D3DFVF_XYZRHW` 2D 描画には非適用、行ベクトル基準 row 2 オフセット平行移動 `[u, v, 1, 0] * texMat` に準拠、`SetTransform(TEXTURE0)` の `[D3D][STUB]` を解消）。
+  - `D3DDeviceState` の `EmitBackbufferQuadIfNeeded()` をダーティフラグ `bb_dirty_` 管理へ変更し、`CopyRects` や `IDirect3DSurface8::LockRect`/`UnlockRect` によるバックバッファ書き換えが発生していないフレーム（1面 3D 描画＋`Clear(ZBUFFER)` のみのフレーム等）で古い 2D メニュー背景が毎フレーム裏側に上書き残留する不具合を根本解消。併せて `IDirect3DSurface8::UnlockRect`（バックバッファ直接ロック）時にゲストロックバッファから直接変換するよう修正。
+  - 3D 描画の `mv`（`WORLD * VIEW`）行列および `D3DRS_RANGEFOGENABLE` を `FrameUniforms` へ転送し、`vs_3d_mvp` でビュー空間深度（`abs(viewPos.z)` / `length(viewPos.xyz)`）を用いた頂点・テーブルリニアフォグ（`D3DFOG_LINEAR`）および `D3DTA_TFACTOR`（`COLOROP` / `ALPHAOP`）が正しく適用されるよう修正。
+- **DirectSound8 / iOS オーディオの音質崩壊・BGM ストリーミング停止の根本修正**:
+  - **ストリーミング再生 & 協調型マルチスレッド実行**: ゲスト側 BGM ストリーミングスレッドが利用する `IDirectSoundNotify`（`QueryInterface(IID_IDirectSoundNotify)` + `SetNotificationPositions`）、`CreateThread` / `ExitThread` / `SuspendThread` / `ResumeThread` / `WaitForSingleObject` / `WaitForMultipleObjects` / `MsgWaitForMultipleObjects` / `PostThreadMessageA/W` / `_beginthread` / `_beginthreadex` / `timeSetEvent` を協調スケジューリングで実装。ホスト側 `SharedPcmBuffer` へ `Unlock` 時に即時同期（2 分割ラップアラウンド・`DSBLOCK_FROMWRITECURSOR` 対応）し、オーディオコールバックからの `uc_mem_read` を排除しつつ、`GetCurrentPosition`（`nBlockAlign` 境界・15ms 先読み write カーソル）と通知イベントをリアルタイム同期。
+  - **音割れ・歪み・二重進行の根絶**: `AVAudioBackend` でハードウェア実サンプルレート（48kHz 等）と 8ms バッファ長を自動検出し、ゼロアロケーション＆ノンブロッキングの `AVAudioSourceNode` プル再生を実装。`IAudioBackend::IsRealtimePull()` により `Present()` 時の `PumpDirectSoundFrame` によるカーソル二重進行を廃止。
+  - **リサンプリング・音量・パン・ソフトクリップ**: 実出力レート基準の分数位相リサンプリング（モノラル→ステレオ変換含む）、`SetVolume` ミリベル→リニアゲイン変換（`pow(10, vol/2000)`）、`SetPan` パンニング、2.5ms デクリック・フェードイン/フェードアウト、Float32 ミキシング（ヘッドルーム `0.70` + `tanh` ソフトクリッパー）を実装。
+- **診断ログ `[AUDIO][STATS]` & ログ UI**:
+  - `CreateSoundBuffer`・初回 `Play`・`SetNotificationPositions`・再生中 5 秒間隔で `[AUDIO][STATS]`（アクティブボイス数・フォーマット・位置・アンダーラン・クリップ・`hwRate`）を出力し、`LogViewerView` に `AUDIO` フィルタを追加。
+
+### Added
+- **テスト追加**: `tests/fixtures/d3d8_tex_audio_test.c` および `aetherwin_d3d8_tex_audio` スイート（`TEXTURE0` UV 変換行列、`D3DFOG_LINEAR`、`SetVolume`/`SetPan`/ソフトクリップ、`bb_dirty_` バックバッファ制御、`IDirectSoundNotify`＋`CreateThread`＋2 分割ラップアラウンド `Lock`/`Unlock` による BGM ストリーミング更新を検証、`ctest` **11/11 PASS**）。
+
 ## [v0.4.4] - 2026-12-15
 
 ### Added

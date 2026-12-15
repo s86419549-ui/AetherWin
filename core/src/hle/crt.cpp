@@ -985,6 +985,33 @@ void RegisterCrt(Emulator& emu) {
         }
         return dst;
     });
+    d.Register("ucrtbase.dll", "_beginthread", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        uint64_t start_addr = ctx.Arg(0);
+        uint64_t arglist = ctx.Arg(2);
+        uint32_t tid = 0;
+        auto th = ctx.GetEmulator().CreateGuestThread(start_addr, arglist, 0, tid);
+        return th ? th->handle : static_cast<uint64_t>(-1);
+    });
+    d.Register("ucrtbase.dll", "_beginthreadex", CallingConv::Cdecl, 0, [](HleContext& ctx) -> uint64_t {
+        uint64_t start_addr = ctx.Arg(2);
+        uint64_t arglist = ctx.Arg(3);
+        uint32_t initflag = static_cast<uint32_t>(ctx.Arg(4));
+        uint64_t thrdaddr = ctx.Arg(5);
+        uint32_t tid = 0;
+        auto th = ctx.GetEmulator().CreateGuestThread(start_addr, arglist, initflag, tid);
+        if (!th) return 0;
+        if (thrdaddr) ctx.Memory().WriteU32(thrdaddr, tid);
+        return th->handle;
+    });
+    auto endthread_fn = [](HleContext& ctx) -> uint64_t {
+        uint32_t code = static_cast<uint32_t>(ctx.Arg(0));
+        if (ctx.GetEmulator().IsOnWorkerThread()) {
+            ctx.GetEmulator().ExitCurrentWorker(code);
+        }
+        return 0;
+    };
+    d.Register("ucrtbase.dll", "_endthread", CallingConv::Cdecl, 0, endthread_fn);
+    d.Register("ucrtbase.dll", "_endthreadex", CallingConv::Cdecl, 0, endthread_fn);
 }
 
 }  // namespace aetherwin::hle

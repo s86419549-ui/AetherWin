@@ -9,20 +9,23 @@ struct VertexIn {
 
 struct FrameUniforms {
     float4x4 mvp;
+    float4x4 mv;
+    float4x4 texMat0;
     float4 viewport;      // x, y, width, height
     float4 fogColor;      // r, g, b, a
     float4 fogParams;     // fogEnable, fogStart, fogEnd, alphaTestEnable
-    float4 extraParams;   // alphaRef, alphaFunc, hasTexture, unused
+    float4 extraParams;   // alphaRef, alphaFunc, hasTexture, rangeFogEnable
     float4 textureFactor; // r, g, b, a
     float4 fogExtra;      // fogTableMode, fogVertexMode, fogDensity, isPerspective
-    uint4 tssColor;       // colorOp, arg1, arg2, unused
+    uint4 tssColor;       // colorOp, arg1, arg2, tex0TransformFlags
     uint4 tssAlpha;       // alphaOp, arg1, arg2, unused
 };
 
 struct VertexOut {
     float4 position [[position]];
     float4 color;
-    float2 uv;
+    float3 uvq;
+    float uvProjected;
     float fogFactor;
     float eyeDepth;
     float applyFog;
@@ -54,7 +57,8 @@ vertex VertexOut vs_2d_rhw(VertexIn in [[stage_in]],
     float ndcZ = clamp(in.pos.z, 0.0, 1.0);
     out.position = float4(ndcX, ndcY, ndcZ, 1.0);
     out.color = in.color;
-    out.uv = in.uv;
+    out.uvq = float3(in.uv, 1.0);
+    out.uvProjected = 0.0;
     out.fogFactor = 1.0;
     out.eyeDepth = 0.0;
     out.applyFog = 0.0;
@@ -65,17 +69,42 @@ vertex VertexOut vs_3d_mvp(VertexIn in [[stage_in]],
                            constant FrameUniforms& u [[buffer(1)]]) {
     VertexOut out;
     float4 pos = u.mvp * float4(in.pos.xyz, 1.0);
+    float4 viewPos = u.mv * float4(in.pos.xyz, 1.0);
     out.position = pos;
     out.color = in.color;
-    out.uv = in.uv;
-    float depth = (u.fogExtra.w > 0.5)
-                      ? abs(pos.w)
-                      : clamp(pos.z / max(abs(pos.w), 1e-5), 0.0, 1.0);
-    out.eyeDepth = depth;
+
+    uint ttff = u.tssColor.w;
+    uint ttffCount = ttff & 0xFFu;
+    bool uvProj = (ttff & 0x100u) != 0u;
+    if (ttffCount == 0u) {
+        out.uvq = float3(in.uv, 1.0);
+        out.uvProjected = 0.0;
+    } else {
+        float4 t = u.texMat0 * float4(in.uv.x, in.uv.y, 1.0, 0.0);
+        if (ttffCount == 1u) {
+            out.uvq = float3(t.x, 0.0, 1.0);
+            out.uvProjected = 0.0;
+        } else if (ttffCount == 2u) {
+            out.uvq = float3(t.xy, 1.0);
+            out.uvProjected = 0.0;
+        } else if (ttffCount == 3u) {
+            out.uvq = float3(t.xy, t.z);
+            out.uvProjected = uvProj ? 1.0 : 0.0;
+        } else {
+            out.uvq = float3(t.xy, t.w);
+            out.uvProjected = uvProj ? 1.0 : 0.0;
+        }
+    }
+
+    float viewDepth = (u.extraParams.w > 0.5) ? length(viewPos.xyz) : abs(viewPos.z);
+    float tableDepth = (u.fogExtra.w > 0.5)
+                           ? viewDepth
+                           : clamp(pos.z / max(abs(pos.w), 1e-5), 0.0, 1.0);
+    out.eyeDepth = tableDepth;
     out.applyFog = 1.0;
     uint vtxMode = uint(u.fogExtra.y + 0.5);
     if (u.fogParams.x > 0.5 && vtxMode != 0u) {
-        out.fogFactor = compute_fog_factor(vtxMode, depth, u.fogParams.y, u.fogParams.z, u.fogExtra.z);
+        out.fogFactor = compute_fog_factor(vtxMode, viewDepth, u.fogParams.y, u.fogParams.z, u.fogExtra.z);
     } else {
         out.fogFactor = 1.0;
     }
@@ -135,7 +164,7 @@ inline float3 combine_tss_rgb(uint op, float3 a1, float3 a2, float4 texCol, floa
     }
 }
 
-inline float combine_tss_alpha(uint op, float a1, float a2, float diffA) {
+inline float combine_tss_alpha(uint op, float a1, float a2, float texA, float diffA, float tfactorA) {
     switch (op) {
         case 1u:  return diffA;                                     // D3DTOP_DISABLE
         case 2u:  return a1;                                        // D3DTOP_SELECTARG1
@@ -145,7 +174,12 @@ inline float combine_tss_alpha(uint op, float a1, float a2, float diffA) {
         case 6u:  return clamp(a1 * a2 * 4.0, 0.0, 1.0);            // D3DTOP_MODULATE4X
         case 7u:  return clamp(a1 + a2, 0.0, 1.0);                  // D3DTOP_ADD
         case 8u:  return clamp(a1 + a2 - 0.5, 0.0, 1.0);            // D3DTOP_ADDSIGNED
+        case 9u:  return clamp((a1 + a2 - 0.5) * 2.0, 0.0, 1.0);    // D3DTOP_ADDSIGNED2X
         case 10u: return clamp(a1 - a2, 0.0, 1.0);                  // D3DTOP_SUBTRACT
+        case 11u: return clamp(a1 + a2 - a1 * a2, 0.0, 1.0);        // D3DTOP_ADDSMOOTH
+        case 12u: return mix(a2, a1, diffA);                        // D3DTOP_BLENDDIFFUSEALPHA
+        case 13u: return mix(a2, a1, texA);                         // D3DTOP_BLENDTEXTUREALPHA
+        case 14u: return mix(a2, a1, tfactorA);                     // D3DTOP_BLENDFACTORALPHA
         default:  return a1 * a2;
     }
 }
@@ -170,7 +204,10 @@ fragment float4 fs_textured(VertexOut in [[stage_in]],
                             constant FrameUniforms& u [[buffer(1)]],
                             texture2d<float> tex [[texture(0)]],
                             sampler samp [[sampler(0)]]) {
-    float4 texCol = tex.sample(samp, in.uv);
+    float2 sampleUv = (in.uvProjected > 0.5 && abs(in.uvq.z) > 1e-6)
+                          ? (in.uvq.xy / in.uvq.z)
+                          : in.uvq.xy;
+    float4 texCol = tex.sample(samp, sampleUv);
     if (u.tssColor.x == 1u) {
         float4 c = in.color;
         if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {
@@ -185,7 +222,7 @@ fragment float4 fs_textured(VertexOut in [[stage_in]],
     float4 a2a = select_tss_arg(u.tssAlpha.z, texCol, in.color, u.textureFactor);
     float4 c;
     c.rgb = combine_tss_rgb(u.tssColor.x, a1c.rgb, a2c.rgb, texCol, in.color, u.textureFactor);
-    c.a   = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, in.color.a);
+    c.a   = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, texCol.a, in.color.a, u.textureFactor.a);
     if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {
         discard_fragment();
     }
@@ -236,7 +273,7 @@ fragment float4 fs_untextured(VertexOut in [[stage_in]],
         } else if (a2Tex) {
             c.a = a1a.a;
         } else {
-            c.a = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, in.color.a);
+            c.a = combine_tss_alpha(u.tssAlpha.x, a1a.a, a2a.a, texCol.a, in.color.a, u.textureFactor.a);
         }
     }
     if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {

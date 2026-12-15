@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -27,6 +28,42 @@ struct EmulatorConfig {
     std::string jit_status;
 };
 
+struct GuestMsg {
+    uint64_t hwnd = 0;
+    uint32_t message = 0;
+    uint64_t wparam = 0;
+    uint64_t lparam = 0;
+};
+
+enum class ThreadWaitKind : uint8_t {
+    None = 0,
+    Sleep,
+    WaitObjects,
+    MsgWaitObjects,
+};
+
+struct GuestThread {
+    uint32_t tid = 0;
+    uint64_t handle = 0;
+    uint64_t start_addr = 0;
+    uint64_t param = 0;
+    uint64_t stack_base = 0;
+    uint64_t stack_size = 0;
+    bool started = false;
+    bool suspended = false;
+    bool exited = false;
+    uint32_t exit_code = 0;
+    bool has_pending_ret = false;
+    uint64_t pending_ret = 0;
+    CpuContextSnapshot saved_ctx;
+    ThreadWaitKind wait_kind = ThreadWaitKind::None;
+    std::vector<uint64_t> wait_handles;
+    bool wait_all = false;
+    uint32_t wake_mask = 0;
+    uint64_t deadline_ms = 0;
+    std::deque<GuestMsg> msg_queue;
+};
+
 class Emulator {
 public:
     Emulator();
@@ -43,6 +80,21 @@ public:
     void Stop();
 
     uint64_t CallGuestFunction(uint64_t addr, const std::vector<uint64_t>& args);
+
+    // Cooperative guest threading
+    std::shared_ptr<GuestThread> CreateGuestThread(uint64_t start_addr, uint64_t param, uint32_t creation_flags, uint32_t& out_tid);
+    void StepCooperativeTasks();
+    bool IsOnWorkerThread() const noexcept { return active_worker_ != nullptr; }
+    std::shared_ptr<GuestThread> ActiveWorkerThread() const noexcept { return active_worker_; }
+    uint32_t CurrentThreadId() const noexcept { return active_worker_ ? active_worker_->tid : 1001U; }
+    bool HasActiveGuestThreads() const noexcept;
+    void SuspendCurrentWorker(ThreadWaitKind kind, std::vector<uint64_t> wait_handles,
+                              bool wait_all, uint32_t wake_mask, uint64_t timeout_ms);
+    void ExitCurrentWorker(uint32_t exit_code);
+    bool PostGuestThreadMessage(uint32_t tid, uint32_t message, uint64_t wparam, uint64_t lparam);
+    bool TrySatisfyWait(const std::vector<uint64_t>& handles, bool wait_all,
+                        bool check_msg_queue, size_t msg_count, uint64_t& out_ret);
+    bool CheckHandleSignaled(uint64_t handle, bool consume);
 
     void NotifyExitProcess(uint32_t exit_code);
     void NotifyFrameBoundary();
@@ -105,6 +157,8 @@ public:
 
 private:
     void RegisterAllHleModules();
+    void RunWorkerSlice(const std::shared_ptr<GuestThread>& th);
+    void SetTebThreadId(uint32_t tid);
     uint64_t GetReturnSentinel() const noexcept;
 
     CpuEngine cpu_;
@@ -147,6 +201,12 @@ private:
     bool diag_summary_emitted_ = false;
     bool exit_dump_emitted_ = false;
     std::atomic<bool> d3d_frame_dump_requested_{false};
+
+    uint32_t next_tid_ = 1002;
+    uint32_t call_depth_ = 0;
+    bool worker_yielded_ = false;
+    std::shared_ptr<GuestThread> active_worker_;
+    std::vector<std::shared_ptr<GuestThread>> guest_threads_;
 };
 
 }  // namespace aetherwin

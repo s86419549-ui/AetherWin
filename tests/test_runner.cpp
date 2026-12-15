@@ -9,6 +9,7 @@
 #include "aetherwin/emulator.hpp"
 #include "aetherwin/headless_backends.hpp"
 #include "aetherwin/hle/d3d_common.hpp"
+#include "aetherwin/hle/dsound.hpp"
 #include "aetherwin/input_keys.hpp"
 
 #ifdef _WIN32
@@ -987,8 +988,165 @@ void RunSuiteD3d8FrameDump() {
     Check(stub_set_material_live == 1 && has_diag_set_material_count2,
           "SetMaterial stub logged once live and aggregated total=2 in DIAG SUMMARY");
     Check(stub_set_light_live == 1 && stub_light_enable_live == 1 &&
-              stub_set_rt_live == 1 && stub_tex0_mat_live == 1,
-          "All D3D8 unimplemented/skipped stub calls logged via [D3D][STUB]");
+              stub_set_rt_live == 1 && stub_tex0_mat_live == 0,
+          "D3D8 stubs logged via [D3D][STUB] and TEXTURE0 is no longer a stub");
+}
+
+void RunSuiteD3d8TexAudio() {
+    std::cout << "=== Running Suite D3D8 TEXTURE0 / Backbuffer / Fog & DirectSound8 Streaming ===\n";
+
+    // 1. Direct unit tests: TEXTURE0 matrix UV transform, linear fog, volume/pan/soft-clip
+    {
+        using aetherwin::hle::D3DDeviceState;
+        const std::array<float, 16> th07_tex0 = {
+            0.496f, 0.000f, 0.000f, 0.000f,
+            0.000f, 0.496f, 0.000f, 0.000f,
+            0.002f, 0.002f, 1.000f, 0.000f,
+            0.000f, 0.000f, 0.000f, 1.000f,
+        };
+        float u = 0.0f, v = 0.0f;
+        D3DDeviceState::TransformTexCoord2D(th07_tex0, aetherwin::hle::kD3dTtffDisable, 1.0f, 1.0f, u, v);
+        Check(std::fabs(u - 1.0f) < 1e-5f && std::fabs(v - 1.0f) < 1e-5f,
+              "d3d8_tex_audio D3DTTFF_DISABLE preserves UV (1,1)");
+
+        D3DDeviceState::TransformTexCoord2D(th07_tex0, aetherwin::hle::kD3dTtffCount2, 0.0f, 0.0f, u, v);
+        Check(std::fabs(u - 0.002f) < 1e-5f && std::fabs(v - 0.002f) < 1e-5f,
+              "d3d8_tex_audio D3DTTFF_COUNT2 (0,0) -> (0.002, 0.002)");
+
+        D3DDeviceState::TransformTexCoord2D(th07_tex0, aetherwin::hle::kD3dTtffCount2, 1.0f, 1.0f, u, v);
+        Check(std::fabs(u - 0.498f) < 1e-5f && std::fabs(v - 0.498f) < 1e-5f,
+              "d3d8_tex_audio D3DTTFF_COUNT2 (1,1) -> (0.498, 0.498)");
+
+        const std::array<float, 16> proj_tex = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.5f, 0.5f, 2.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        D3DDeviceState::TransformTexCoord2D(
+            proj_tex, aetherwin::hle::kD3dTtffCount3 | aetherwin::hle::kD3dTtffProjected,
+            0.5f, 0.5f, u, v);
+        Check(std::fabs(u - 0.5f) < 1e-5f && std::fabs(v - 0.5f) < 1e-5f,
+              "d3d8_tex_audio D3DTTFF_COUNT3|PROJECTED divides by Z");
+
+        Check(std::fabs(D3DDeviceState::ComputeLinearFogFactor(100.0f, 201.0f, 800.0f) - 1.0f) < 1e-5f,
+              "d3d8_tex_audio LinearFog depth=100 -> 1.0");
+        Check(std::fabs(D3DDeviceState::ComputeLinearFogFactor(500.5f, 201.0f, 800.0f) - 0.5f) < 1e-5f,
+              "d3d8_tex_audio LinearFog depth=500.5 -> 0.5");
+        Check(std::fabs(D3DDeviceState::ComputeLinearFogFactor(800.0f, 201.0f, 800.0f) - 0.0f) < 1e-5f,
+              "d3d8_tex_audio LinearFog depth=800 -> 0.0");
+
+        Check(std::fabs(aetherwin::hle::VolumeMillibelsToGain(0) - 1.0f) < 1e-5f,
+              "d3d8_tex_audio Volume 0mB -> 1.0");
+        Check(std::fabs(aetherwin::hle::VolumeMillibelsToGain(-600) - std::pow(10.0f, -0.3f)) < 1e-4f,
+              "d3d8_tex_audio Volume -600mB -> 10^-0.3");
+        Check(std::fabs(aetherwin::hle::VolumeMillibelsToGain(-2000) - 0.1f) < 1e-5f,
+              "d3d8_tex_audio Volume -2000mB -> 0.1");
+        Check(aetherwin::hle::VolumeMillibelsToGain(-10000) == 0.0f,
+              "d3d8_tex_audio Volume -10000mB -> 0.0");
+
+        float pl = 0.0f, pr = 0.0f;
+        aetherwin::hle::ComputePanGains(-2000, pl, pr);
+        Check(std::fabs(pl - 1.0f) < 1e-5f && std::fabs(pr - 0.1f) < 1e-5f,
+              "d3d8_tex_audio Pan -2000mB -> L=1.0, R=0.1");
+        aetherwin::hle::ComputePanGains(2000, pl, pr);
+        Check(std::fabs(pl - 0.1f) < 1e-5f && std::fabs(pr - 1.0f) < 1e-5f,
+              "d3d8_tex_audio Pan +2000mB -> L=0.1, R=1.0");
+
+        bool clipped = false;
+        float sc_lin = aetherwin::hle::ApplySoftClip(0.5f, clipped);
+        Check(!clipped && std::fabs(sc_lin - 0.5f) < 1e-5f,
+              "d3d8_tex_audio SoftClip linear below threshold");
+        float sc_hi = aetherwin::hle::ApplySoftClip(2.5f, clipped);
+        Check(clipped && sc_hi > 0.85f && sc_hi <= 1.0f,
+              "d3d8_tex_audio SoftClip smoothly limits peak to (0.85, 1.0]");
+    }
+
+    // 2. Guest 32-bit .exe verification
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path exe_src = bin_dir / "d3d8_tex_audio_test_x86.exe";
+    fs::path sandbox = bin_dir / "sandbox_d3d8_tex_audio";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    fs::path emu_exe = sandbox / exe_src.filename();
+    fs::copy_file(exe_src, emu_exe, fs::copy_options::overwrite_existing);
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error) {
+            std::cerr << "  [d3d8_tex_audio] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(emu_exe, load_err), "d3d8_tex_audio LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(), "d3d8_tex_audio RunToExit");
+    Check(emu.ExitCode() == 0, "d3d8_tex_audio ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("D3D8_TEX_AUDIO_OK") != std::string::npos,
+          "d3d8_tex_audio guest OK (" + console_out + ")");
+
+    // Extract refills=N
+    int refills = 0;
+    auto rpos = console_out.find("refills=");
+    if (rpos != std::string::npos) {
+        refills = std::atoi(console_out.c_str() + rpos + 8);
+    }
+    Check(refills >= 2, "d3d8_tex_audio cooperative streaming worker refilled >= 2 times (got " + std::to_string(refills) + ")");
+
+    // Frame 1: BackBuffer + 2D = 2 draws
+    // Frame 2: NO BackBuffer + 3D + 2D = 2 draws (total 4)
+    // Frame 3: BackBuffer (from LockRect) + 2D = 2 draws (total 6)
+    // Frames 4..28 (25 audio loop frames): Present with no draws
+    const auto& cmds = render.DrawCommands();
+    Check(cmds.size() == 6, "d3d8_tex_audio exact 6 draw commands (BackBuffer emitted ONLY when dirty; got " + std::to_string(cmds.size()) + ")");
+    if (cmds.size() >= 6) {
+        // cmd[0] = Frame 1 BackBuffer quad
+        // cmd[2] = Frame 2 3D draw (must NOT have a BackBuffer quad before it!)
+        Check(cmds[0].is_2d_rhw && cmds[0].texture != 0, "d3d8_tex_audio cmd[0] is Frame 1 BackBuffer quad");
+        Check(!cmds[2].is_2d_rhw && cmds[2].tex0_transform_flags == 2 &&
+                  std::fabs(cmds[2].tex0_matrix[0] - 0.496f) < 1e-4f &&
+                  std::fabs(cmds[2].tex0_matrix[8] - 0.002f) < 1e-4f,
+              "d3d8_tex_audio cmd[2] is 3D draw with TEXTURE0 matrix & D3DTTFF_COUNT2");
+        Check(std::fabs(cmds[2].mv[14] - 500.5f) < 1e-3f && cmds[2].is_perspective,
+              "d3d8_tex_audio cmd[2] propagated view matrix mv[14]=500.5 & perspective flag");
+        Check(cmds[2].fog_enable && cmds[2].fog_vertex_mode == 3 &&
+                  std::fabs(cmds[2].fog_start - 201.0f) < 1e-3f &&
+                  std::fabs(cmds[2].fog_end - 800.0f) < 1e-3f,
+              "d3d8_tex_audio cmd[2] linear vertex fog states propagated");
+        Check(cmds[3].is_2d_rhw && cmds[3].tex0_transform_flags == 2,
+              "d3d8_tex_audio cmd[3] is 2D RHW (shader ignores TEXTURE0 on RHW)");
+        // cmd[4] = Frame 3 BackBuffer quad written via LockRect/UnlockRect (green pixel)
+        auto bb_it = render.Textures().find(cmds[4].texture);
+        Check(bb_it != render.Textures().end() && bb_it->second.rgba.size() >= 4 &&
+                  bb_it->second.rgba[0] == 0 && bb_it->second.rgba[1] == 255 &&
+                  bb_it->second.rgba[2] == 0 && bb_it->second.rgba[3] == 255,
+              "d3d8_tex_audio Frame 3 BackBuffer LockRect->UnlockRect green pixel emitted");
+    }
+
+    size_t tex0_stub_count = 0;
+    size_t audio_stats_count = 0;
+    for (const auto& l : logs) {
+        if (l.find("[D3D][STUB] D3DDevice::SetTransform(TEXTURE0)") != std::string::npos) ++tex0_stub_count;
+        if (l.find("[AUDIO][STATS]") != std::string::npos) ++audio_stats_count;
+    }
+    Check(tex0_stub_count == 0, "d3d8_tex_audio ZERO [D3D][STUB] SetTransform(TEXTURE0) logs");
+    Check(audio_stats_count >= 3, "d3d8_tex_audio emitted [AUDIO][STATS] logs (got " + std::to_string(audio_stats_count) + ")");
+    Check(audio.TotalSubmittedFrames() > 0 && audio.HasNonZeroSamples(),
+          "d3d8_tex_audio produced non-zero streamed+mixed PCM (" + std::to_string(audio.TotalSubmittedFrames()) + " frames)");
 }
 
 }  // namespace
@@ -1030,6 +1188,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "d3d8_frame_dump" || suite == "all") {
         RunSuiteD3d8FrameDump();
+    }
+    if (suite == "d3d8_tex_audio" || suite == "all") {
+        RunSuiteD3d8TexAudio();
     }
 
     return g_failed ? 1 : 0;

@@ -93,6 +93,21 @@ struct D3DDrawCommand {
         0, 0, 1, 0,
         0, 0, 0, 1,
     };
+    std::array<float, 16> mv = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    std::array<float, 16> tex0_matrix = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+    uint32_t tex0_transform_flags = 0;  // D3DTTFF_DISABLE
+    bool is_perspective = false;
+    bool range_fog_enable = false;
 };
 
 struct RenderFrameStats {
@@ -124,6 +139,7 @@ public:
 };
 
 using AudioMixerCallback = std::function<void(int16_t* out_interleaved, size_t frame_count)>;
+using AudioFloatMixerCallback = std::function<void(float* out_interleaved, size_t frame_count, uint32_t output_sample_rate)>;
 
 class IAudioBackend {
 public:
@@ -132,6 +148,10 @@ public:
     virtual bool Init(uint32_t sample_rate, uint16_t channels) = 0;
     virtual void SubmitMixedPCM(const int16_t* samples, size_t frame_count) = 0;
     virtual void SetMixerCallback(AudioMixerCallback fn) = 0;
+    virtual void SetFloatMixerCallback(AudioFloatMixerCallback fn) { (void)fn; }
+    virtual bool IsRealtimePull() const { return false; }
+    virtual uint32_t OutputSampleRate() const { return 44100; }
+    virtual uint64_t UnderrunCount() const { return 0; }
     virtual void Shutdown() = 0;
 };
 

@@ -223,10 +223,13 @@ uint64_t CreateSurface8Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
             UploadTextureFromBuffer(ctx.GetEmulator(), s->parent_tex);
         } else if (s->is_backbuffer && s->guest_lock_buf) {
             if (auto dev = s->owner_device.lock()) {
+                uint32_t pitch = s->pitch ? s->pitch : s->width * D3DDeviceState::BytesPerPixel(s->format);
+                size_t raw_sz = static_cast<size_t>(pitch) * s->height;
+                std::vector<uint8_t> raw(raw_sz);
+                ctx.Memory().ReadBytes(s->guest_lock_buf, raw.data(), raw_sz);
                 std::vector<uint8_t> rgba;
-                if (ReadSurfaceRgba(ctx.GetEmulator(), s, rgba)) {
-                    dev->BlitRgbaToBackbuffer(rgba.data(), s->width, s->height, 0, 0, s->width, s->height, 0, 0);
-                }
+                D3DDeviceState::ConvertTextureToRgba8888(s->format, raw.data(), pitch, s->width, s->height, rgba);
+                dev->BlitRgbaToBackbuffer(rgba.data(), s->width, s->height, 0, 0, s->width, s->height, 0, 0);
             }
         }
         return 0;

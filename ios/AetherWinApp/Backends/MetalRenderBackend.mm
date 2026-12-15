@@ -27,6 +27,8 @@ namespace {
 
 struct alignas(16) FrameUniforms {
     float mvp[16];
+    float mv[16];
+    float texMat0[16];
     float viewport[4];
     float fogColor[4];
     float fogParams[4];
@@ -36,6 +38,12 @@ struct alignas(16) FrameUniforms {
     uint32_t tssColor[4];
     uint32_t tssAlpha[4];
 };
+static_assert(sizeof(FrameUniforms) == 320, "FrameUniforms layout mismatch with Shaders.metal");
+
+void SetIdentityMatrix(float m[16]) {
+    std::memset(m, 0, sizeof(float) * 16);
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
 
 MTLSamplerAddressMode ToMtlAddressMode(uint32_t d3d_addr) {
     switch (d3d_addr) {
@@ -452,6 +460,9 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 {{(float)vw, (float)vh, 0, 1}, {1, 1, 1, 1}, {1, 1}},
             };
             FrameUniforms u{};
+            SetIdentityMatrix(u.mvp);
+            SetIdentityMatrix(u.mv);
+            SetIdentityMatrix(u.texMat0);
             u.viewport[2] = (float)vw;
             u.viewport[3] = (float)vh;
             u.extraParams[2] = 1.0f;
@@ -502,6 +513,9 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                     {{x1, y1, cz, 1.0f}, {r, g, b, a}, {0.0f, 0.0f}},
                 };
                 FrameUniforms u{};
+                SetIdentityMatrix(u.mvp);
+                SetIdentityMatrix(u.mv);
+                SetIdentityMatrix(u.texMat0);
                 u.viewport[2] = static_cast<float>(bbw);
                 u.viewport[3] = static_cast<float>(bbh);
                 u.textureFactor[0] = u.textureFactor[1] = u.textureFactor[2] = u.textureFactor[3] = 1.0f;
@@ -536,6 +550,8 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
             FrameUniforms u{};
             std::memcpy(u.mvp, cmd.mvp.data(), sizeof(u.mvp));
+            std::memcpy(u.mv, cmd.mv.data(), sizeof(u.mv));
+            std::memcpy(u.texMat0, cmd.tex0_matrix.data(), sizeof(u.texMat0));
             if (cmd.is_2d_rhw) {
                 [enc setViewport:(MTLViewport){0.0, 0.0, drawableW, drawableH, 0.0, 1.0}];
                 [enc setScissorRect:MakeScaledScissorRect(cmd.viewport_x, cmd.viewport_y,
@@ -573,14 +589,15 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.extraParams[0] = cmd.alpha_ref;
             u.extraParams[1] = static_cast<float>(cmd.alpha_func);
             u.extraParams[2] = textured ? 1.0f : 0.0f;
-            u.extraParams[3] = 0.0f;
+            u.extraParams[3] = cmd.range_fog_enable ? 1.0f : 0.0f;
 
             u.textureFactor[0] = ((cmd.texture_factor >> 16) & 0xFFU) / 255.0f;
             u.textureFactor[1] = ((cmd.texture_factor >> 8) & 0xFFU) / 255.0f;
             u.textureFactor[2] = (cmd.texture_factor & 0xFFU) / 255.0f;
             u.textureFactor[3] = ((cmd.texture_factor >> 24) & 0xFFU) / 255.0f;
 
-            const bool is_persp = (std::fabs(cmd.mvp[11]) > 1e-6f || std::fabs(cmd.mvp[15] - 1.0f) > 1e-5f);
+            const bool is_persp = cmd.is_perspective ||
+                                  (std::fabs(cmd.mvp[11]) > 1e-6f || std::fabs(cmd.mvp[15] - 1.0f) > 1e-5f);
             u.fogExtra[0] = static_cast<float>(cmd.fog_table_mode);
             u.fogExtra[1] = static_cast<float>(cmd.fog_vertex_mode);
             u.fogExtra[2] = cmd.fog_density;
@@ -589,7 +606,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             u.tssColor[0] = cmd.color_op;
             u.tssColor[1] = cmd.color_arg1;
             u.tssColor[2] = cmd.color_arg2;
-            u.tssColor[3] = 0;
+            u.tssColor[3] = cmd.is_2d_rhw ? 0U : cmd.tex0_transform_flags;
             u.tssAlpha[0] = cmd.alpha_op;
             u.tssAlpha[1] = cmd.alpha_arg1;
             u.tssAlpha[2] = cmd.alpha_arg2;

@@ -332,18 +332,36 @@ uint64_t CreateWindowExImpl(HleContext& ctx, bool is_wide) {
 uint64_t PeekMessageImpl(HleContext& ctx) {
     uint64_t lpMsg = ctx.Arg(0);
     uint32_t wRemoveMsg = static_cast<uint32_t>(ctx.Arg(4));
-    auto st = GetU32State(ctx.GetEmulator());
+    auto& emu = ctx.GetEmulator();
+
+    if (emu.IsOnWorkerThread()) {
+        auto worker = emu.ActiveWorkerThread();
+        if (!worker || worker->msg_queue.empty()) {
+            return 0;
+        }
+        GuestMsg gm = worker->msg_queue.front();
+        if (wRemoveMsg & PM_REMOVE) {
+            worker->msg_queue.pop_front();
+        }
+        if (lpMsg) {
+            QueuedMsg qm{gm.hwnd, gm.message, gm.wparam, gm.lparam};
+            WriteMsgToGuest(ctx, lpMsg, qm);
+        }
+        return 1;
+    }
+
+    auto st = GetU32State(emu);
 
     if (st->msg_queue.empty() && !st->polled_this_frame) {
-        PollInputIntoQueue(ctx.GetEmulator(), *st);
+        PollInputIntoQueue(emu, *st);
         st->polled_this_frame = true;
     }
 
     if (st->msg_queue.empty()) {
         st->polled_this_frame = false;
-        ctx.GetEmulator().AdvanceVirtualClockMs(16);
-        if (!ctx.GetEmulator().IsD3DDeviceActive()) {
-            ctx.GetEmulator().NotifyFrameBoundary();
+        emu.AdvanceVirtualClockMs(16);
+        if (!emu.IsD3DDeviceActive()) {
+            emu.NotifyFrameBoundary();
         }
         return 0;
     }
@@ -360,7 +378,26 @@ uint64_t PeekMessageImpl(HleContext& ctx) {
 
 uint64_t GetMessageImpl(HleContext& ctx) {
     uint64_t lpMsg = ctx.Arg(0);
-    auto st = GetU32State(ctx.GetEmulator());
+    auto& emu = ctx.GetEmulator();
+
+    if (emu.IsOnWorkerThread()) {
+        auto worker = emu.ActiveWorkerThread();
+        if (!worker || worker->msg_queue.empty()) {
+            if (worker) {
+                emu.SuspendCurrentWorker(ThreadWaitKind::MsgWaitObjects, {}, false, 0xFFU, 0xFFFFFFFFULL);
+            }
+            return 1;
+        }
+        GuestMsg gm = worker->msg_queue.front();
+        worker->msg_queue.pop_front();
+        if (lpMsg) {
+            QueuedMsg qm{gm.hwnd, gm.message, gm.wparam, gm.lparam};
+            WriteMsgToGuest(ctx, lpMsg, qm);
+        }
+        return (gm.message == WM_QUIT) ? 0 : 1;
+    }
+
+    auto st = GetU32State(emu);
 
     if (st->msg_queue.empty()) {
         PollInputIntoQueue(ctx.GetEmulator(), *st);
@@ -795,18 +832,69 @@ void RegisterUser32(Emulator& emu) {
     d.Register("user32.dll", "KillTimer", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
     d.Register("user32.dll", "SetKeyboardState", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
     d.Register("user32.dll", "WINNLSEnableIME", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
-    d.Register("user32.dll", "PostThreadMessageA", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+    auto post_thread_msg = [](HleContext& ctx) -> uint64_t {
+        uint32_t tid = static_cast<uint32_t>(ctx.Arg(0));
+        uint32_t msg = static_cast<uint32_t>(ctx.Arg(1));
+        uint64_t wp = ctx.Arg(2);
+        uint64_t lp = ctx.Arg(3);
+        if (ctx.GetEmulator().PostGuestThreadMessage(tid, msg, wp, lp)) {
+            return 1;
+        }
         auto st = GetU32State(ctx.GetEmulator());
         QueuedMsg m{};
         m.hwnd = st->primary_hwnd;
-        m.message = static_cast<uint32_t>(ctx.Arg(1));
-        m.wparam = ctx.Arg(2);
-        m.lparam = ctx.Arg(3);
+        m.message = msg;
+        m.wparam = wp;
+        m.lparam = lp;
         st->msg_queue.push_back(m);
         return 1;
-    });
-    d.Register("user32.dll", "MsgWaitForMultipleObjects", CallingConv::Stdcall, 5, [](HleContext&) -> uint64_t {
-        return 0;  // WAIT_OBJECT_0
+    };
+    d.Register("user32.dll", "PostThreadMessageA", CallingConv::Stdcall, 4, post_thread_msg);
+    d.Register("user32.dll", "PostThreadMessageW", CallingConv::Stdcall, 4, post_thread_msg);
+    d.Register("user32.dll", "MsgWaitForMultipleObjects", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint32_t count = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t p_handles = ctx.Arg(1);
+        bool wait_all = ctx.Arg(2) != 0;
+        uint32_t timeout_ms = static_cast<uint32_t>(ctx.Arg(3));
+        uint32_t wake_mask = static_cast<uint32_t>(ctx.Arg(4));
+
+        std::vector<uint64_t> handles;
+        if (count > 0 && p_handles) {
+            uint32_t safe_cnt = std::min<uint32_t>(count, 64);
+            handles.reserve(safe_cnt);
+            size_t ptr_sz = ctx.Memory().PointerSize();
+            for (uint32_t i = 0; i < safe_cnt; ++i) {
+                handles.push_back(ctx.Memory().ReadPointer(p_handles + i * ptr_sz));
+            }
+        }
+
+        auto& emu = ctx.GetEmulator();
+        uint64_t ret = 0;
+        if (emu.IsOnWorkerThread()) {
+            auto worker = emu.ActiveWorkerThread();
+            size_t qsz = worker ? worker->msg_queue.size() : 0;
+            if (emu.TrySatisfyWait(handles, wait_all, wake_mask != 0, qsz, ret)) {
+                return ret;
+            }
+            if (timeout_ms == 0) {
+                return 0x102ULL;  // WAIT_TIMEOUT
+            }
+            emu.SuspendCurrentWorker(ThreadWaitKind::MsgWaitObjects, std::move(handles), wait_all, wake_mask, timeout_ms);
+            return 0x102ULL;
+        }
+
+        auto st = GetU32State(emu);
+        if (emu.TrySatisfyWait(handles, wait_all, wake_mask != 0, st->msg_queue.size(), ret)) {
+            return ret;
+        }
+        if (timeout_ms == 0) {
+            return emu.HasActiveGuestThreads() ? 0x102ULL : static_cast<uint64_t>(handles.size());
+        }
+        emu.StepCooperativeTasks();
+        if (emu.TrySatisfyWait(handles, wait_all, wake_mask != 0, st->msg_queue.size(), ret)) {
+            return ret;
+        }
+        return static_cast<uint64_t>(handles.size());
     });
     d.Register("user32.dll", "SetCursor", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
 }

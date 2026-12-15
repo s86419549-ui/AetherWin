@@ -287,7 +287,7 @@ bool CpuEngine::InitTebPeb64() {
     return true;
 }
 
-RunStopReason CpuEngine::RunUntil(uint64_t start_ip, uint64_t until_ip) {
+RunStopReason CpuEngine::RunUntil(uint64_t start_ip, uint64_t until_ip, size_t max_insns) {
     if (!uc_) {
         return RunStopReason::Fault;
     }
@@ -295,7 +295,7 @@ RunStopReason CpuEngine::RunUntil(uint64_t start_ip, uint64_t until_ip) {
     faulted_ = false;
     stop_requested_ = false;
 
-    uc_err err = uc_emu_start(uc_, start_ip, until_ip, 0, 0);
+    uc_err err = uc_emu_start(uc_, start_ip, until_ip, 0, max_insns);
     if (pending_stub_id_.has_value()) {
         return RunStopReason::StubCall;
     }
@@ -309,6 +309,9 @@ RunStopReason CpuEngine::RunUntil(uint64_t start_ip, uint64_t until_ip) {
     }
     if (stop_requested_) {
         return RunStopReason::Stopped;
+    }
+    if (max_insns > 0 && GetIP() != until_ip) {
+        return RunStopReason::SliceLimit;
     }
     return RunStopReason::ReachedUntil;
 }

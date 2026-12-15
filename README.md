@@ -7,7 +7,7 @@
 
 **AetherWin** は、非脱獄・JIT 有効化済みの iOS デバイス上で **Windows 実行ファイル（PE32 32bit / PE32+ 64bit `.exe`）を OS ブートなしで直接高速実行する** ユーザー空間エミュレータです。
 
-> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化 + FPU/SSE 制御ワード初期化 + D3D8 デバイス/3D・クリア・Z/カリング・フォグ・サーフェス転送・TSS パイプライン + 1フレーム完全詳細ダンプ `[D3D][DUMP]`・`[D3D][STUB]` 可視化 + 入力ニュートラル/状態変化トレース + 構造化診断ログ）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **10/10 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）、`.txt` セッションログ自動書き出し・手動 1フレーム詳細ダンプ UI・アプリ内ログ共有 UI、および `touchesCancelled` / 非アクティブ時リセット対応の仮想パッドを備え、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
+> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化 + FPU/SSE 制御ワード初期化 + D3D8 デバイス/3D・`TEXTURE0` 行列・ダーティ管理バックバッファ・ビュー空間フォグ・サーフェス転送・TSS パイプライン + 1フレーム完全詳細ダンプ `[D3D][DUMP]`・`[D3D][STUB]` 可視化 + DirectSound8 `IDirectSoundNotify`/協調スレッドストリーミング・Float32 ソフトクリップ・`[AUDIO][STATS]` + 入力ニュートラル/状態変化トレース + 構造化診断ログ）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **11/11 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）、`.txt` セッションログ自動書き出し・手動 1フレーム詳細ダンプ UI・アプリ内ログ共有 UI、および `touchesCancelled` / 非アクティブ時リセット対応の仮想パッドを備え、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
 
 ---
 
@@ -16,7 +16,7 @@
 - **PE32 (x86) / PE32+ (x86_64) 両対応**: PE ヘッダの `OptionalHeader.Magic` に応じて Unicorn Engine v2（`UC_MODE_32` / `UC_MODE_64`）を自動切り替えし、`.reloc` 再配置・IAT トランポリン解決・TEB/PEB 構築を実行。
 - **iOS 26/27 TXM（Split-W^X）JIT コードキャッシュ対応**: `IOSJITAllocator` が StikDebug `universal.js` 互換プロトコル（`JIT26PrepareRegion` / `JIT26Detach`）で 32 MiB の RX 領域を確保し、`vm_remap` による RW ミラーを生成。Unicorn v2.1.1 側の外部コードキャッシュパッチ（`uc_ios_set_jit_pool` / `uc_tcg_splitwx_diff`）と `sys_dcache_flush` + `sys_icache_invalidate` により TXM 環境でも安全に JIT 実行。
 - **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動・システム情報/ロケール/例外 API 含む）・`user32`・`gdi32`（DIB・フォント/テキスト）・`winmm`（タイマー・ジョイスティック・MIDI スタブ）・`ole32`（`CoInitialize`/`CoUninitialize`/`CoCreateInstance`）・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。起動ヘッダ `[BOOT]`・IAT 未実装一覧 `[LOADER]`・`[VFS][MISS]` / `[HLE][MISS]`・D3D8 1フレーム完全詳細ダンプ `[D3D][DUMP]`（自動 3D/20+ テクスチャトリガ＋手動トリガ）＆未実装 COM スタブ可視化 `[D3D][STUB]`・終了/クラッシュ時の全レジスタ＋スタック上位 16 ワード＋直近 64 件 HLE/COM 履歴ダンプに対応。
-- **自動セッションログ & iOS ログ共有 UI**: 起動ごとに `Documents/Logs/<ExeName>_YYYYMMDD_HHMMSS.txt` と `latest.txt` へ同期フラッシュ書き出し（最新 20 件ローテーション）し、ネイティブ例外・シグナル（`SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`）時のバックトレース記録にも対応。ライブラリ画面・ゲーム HUD から `LogViewerView` を開き、カテゴリ別フィルタ（ALL / WARN+ERR / VFS / D3D / INPUT）・手動「1フレーム詳細ダンプ」・全文コピー・`ShareLink` による `.txt` 共有が可能。
+- **自動セッションログ & iOS ログ共有 UI**: 起動ごとに `Documents/Logs/<ExeName>_YYYYMMDD_HHMMSS.txt` と `latest.txt` へ同期フラッシュ書き出し（最新 20 件ローテーション）し、ネイティブ例外・シグナル（`SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`）時のバックトレース記録にも対応。ライブラリ画面・ゲーム HUD から `LogViewerView` を開き、カテゴリ別フィルタ（ALL / WARN+ERR / VFS / D3D / AUDIO / INPUT）・手動「1フレーム詳細ダンプ」・全文コピー・`ShareLink` による `.txt` 共有が可能。
 - **再入安全なトランポリン & コールバック制御**: ゲストの `WndProc` や `IDirectInput8::EnumDevices` コールバックを `uc_context_save` / `uc_context_restore` でレジスタ退避した上でネスト実行可能。
 - **Shift-JIS（CP932）組み込み変換 & ケースインセンシティブ VFS**: プラットフォーム非依存の CP932 ↔ UTF-16/UTF-8 変換テーブル（`core/src/cp932_table.inl`）と大文字小文字を区別しない仮想ファイルシステムを内蔵し、日本語ファイル名やパス区切りを正確に解決。
 - **iOS ゲームライブラリ管理 UI**: フォルダ／単体 `.exe` の分離インポート、バックグラウンドコピー＆進捗表示、`Documents/Games/`・`Documents/` 直下の自動スキャン、フォルダ内複数 `.exe` の起動選択＆メイン `.exe` 記憶に対応。
@@ -61,16 +61,17 @@
 ### Graphics（GDI / Direct3D 8 & 9 → Metal）
 - **GDI DIB**: `CreateDIBSection` / `BitBlt` / `StretchDIBits` / `SetDIBitsToDevice` で BGRA → RGBA8888 変換し `IRenderBackend::PresentFramebuffer` へ転送。
 - **Direct3D 8 / 9 FFP**: `IDirect3D8` / `IDirect3DDevice8`（全 98 スロット stdcall 引数テーブル・`GetBackBuffer`/`CopyRects` によるバックバッファ＆テクスチャサーフェス転送・`GetSurfaceLevel` `LockRect`/`UnlockRect`・`UpdateTexture`・`CreateRenderTarget`・`ResourceManagerDiscardBytes`・`SetTextureStageState` 等）および `IDirect3D9` / `IDirect3DDevice9` の正確な COM vtable を `D3DDeviceState` へ接続。`D3DPT_TRIANGLELIST`/`TRIANGLESTRIP`/`TRIANGLEFAN` 展開、`D3DFVF_DIFFUSE` 未指定頂点の白 `(1,1,1,1)` デフォルト化、非 `TEX1` FVF 時の未バインド扱い、アルファ無し形式（`X8R8G8B8`/`R5G6B5`/`X1R5G5B5`/`X4R4G4B4`）の `A=255` 補完、`Clear`（矩形配列 `pRects`・ビューポートクリップ・Z 専用クリア）に対応。
-  - 頂点シェーダ: `vs_2d_rhw`（仮想解像度から Metal NDC 変換、Y 反転）、`vs_3d_mvp`（Direct3D 行ベクトル×行優先 World/View/Projection 行列・頂点/テーブルフォグ深度）。
+  - 頂点シェーダ: `vs_2d_rhw`（仮想解像度から Metal NDC 変換、Y 反転）、`vs_3d_mvp`（Direct3D 行ベクトル×行優先 World/View/Projection 行列、`D3DTS_TEXTURE0` テクスチャ座標変換・`D3DTSS_TEXTURETRANSFORMFLAGS`、ビュー空間深度ベース頂点/テーブルフォグ）。
   - フラグメントシェーダ: `fs_textured` / `fs_untextured`（Stage 0 `COLOROP`/`ALPHAOP`/`TEXTUREFACTOR`/`D3DTA_DIFFUSE`、テーブル/頂点フォグ `LINEAR`/`EXP`/`EXP2`、`ALPHATESTENABLE` + `ALPHAFUNC` による `discard_fragment()` 対応）。
+  - バックバッファ転送のダーティ管理（`bb_dirty_`）により、`CopyRects` または `LockRect`/`UnlockRect` 更新フレームのみバックバッファクアッドを描画。
   - 深度・カリング・ブレンド・サンプラーステート: `MTLDepthStencilState`（`ZENABLE`/`ZWRITEENABLE`/`ZFUNC` + `Depth32Float`）、`D3DRS_CULLMODE`、`D3DRS_SRCBLEND`/`DESTBLEND`/`BLENDOP` 組み合わせの PSO キャッシュ、および `ADDRESSU`/`ADDRESSV`（`WRAP`/`MIRROR`/`CLAMP`）サンプラーキャッシュ。
   - テクスチャ形式: `A8R8G8B8`, `X8R8G8B8`, `A8B8G8R8`, `X8B8G8R8`, `A4R4G4B4`, `X4R4G4B4`, `A1R5G5B5`, `X1R5G5B5`, `R5G6B5`, `R8G8B8`, `A8`, `L8`, `A8L8` ↔ `RGBA8888`。
 
 ### Audio（DirectSound 8 → `AVAudioEngine`）
-- `DirectSoundCreate8` / `DirectSoundCreate`（名前・序数 `Ordinal_11` / `Ordinal_1` 両対応）。
-- `IDirectSoundBuffer::Lock` / `Unlock` のリングバッファラップアラウンド（2 ポインタ返却）に対応。
-- 8bit/16bit・モノラル/ステレオ・任意周波数を 44.1kHz 16bit ステレオへ線形補間リサンプリングし、`SetVolume` のミリベル（`-10000..0`）を `pow(10.0, vol / 2000.0)` でスケーリングしてミキシング。
-- iOS 実機では `AVAudioEngine` + `AVAudioSourceNode` でリアルタイムにサンプルをプル再生。
+- `DirectSoundCreate8` / `DirectSoundCreate`（名前・序数 `Ordinal_11` / `Ordinal_1` 両対応）および `IDirectSoundNotify`（`SetNotificationPositions`）。
+- `IDirectSoundBuffer::Lock` / `Unlock` のリングバッファラップアラウンド（2 ポインタ返却・`DSBLOCK_FROMWRITECURSOR`）とホスト側 `SharedPcmBuffer` 同期、協調型ゲストスレッド（`CreateThread` / `WaitForMultipleObjects` / `MsgWaitForMultipleObjects` / `timeSetEvent`）による BGM ストリーミング更新に対応。
+- 8bit/16bit・モノラル/ステレオ・任意周波数をハードウェア実出力サンプルレート（44.1kHz / 48kHz 等）へ線形補間リサンプリングし、`SetVolume` ミリベル・`SetPan` パンニング・2.5ms デクリックフェード・Float32 ヘッドルーム＋`tanh` ソフトクリッピングで合成。
+- iOS 実機では `AVAudioEngine` + `AVAudioSourceNode`（8ms 希望 I/O バッファ・ゼロアロケーションプル・中断復帰対応）でリアルタイム再生し、`[AUDIO][STATS]` 診断統計を出力。
 
 ### Input（4 系統 API → iOS 入力デバイス）
 
@@ -118,6 +119,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `fpu_d3d8_fix_test_x86.exe`（x87 `FPCW`/`FPSW`/`FPTAG`・`MXCSR` 例外マスク初期化、`_controlfp`/`_control87`/`_fpreset`、512×256 `D3DFMT_A4R4G4B4` ピッチ＆ピクセル変換、`CopyRects`→`LockRect` 再ロック保持、`XYZRHW`・フォグ・`TEXTUREFACTOR`・`SetTextureStageState`、`RaiseException` スロットリング検証）
 - `d3d8_3d_input_test_x86.exe`（D3D8 非 RHW 3D 描画・`SetTransform`・`SetViewport`・矩形指定 `Clear`・Z/カリング・フォグ・TSS・非 `TEX1` FVF 検証、および `dinput8`/`winmm`/`xinput`/`user32` 未接続＆ニュートラル軸値・`DIPROP_RANGE`・`[INPUT][TRACE]` 状態変化限定ログ検証）
 - `d3d8_frame_dump_test_x86.exe`（D3D8 1フレーム完全詳細ダンプ `[D3D][DUMP]` の 3 トリガー `AUTO_FIRST_3D_XYZ` / `AUTO_ACTIVE_TEXTURES_GE_20` / `MANUAL`・`Clear`/`CopyRects`/`UpdateTexture`/`SetRenderTarget`/`SetViewport`/`SetTransform`/4種 Draw・先頭 4 頂点 `clip`/`ndc`・RenderState/TSS0・Metal 統計・`[D3D][STUB]` 重複抑止集約検証）
+- `d3d8_tex_audio_test_x86.exe`（`D3DTS_TEXTURE0` UV 変換行列・`D3DTTFF_*`・`bb_dirty_` バックバッファ制御・`D3DFOG_LINEAR`、および DirectSound8 2分割ラップアラウンド `Lock`/`Unlock`・`IDirectSoundNotify`＋`CreateThread`＋`MsgWaitForMultipleObjects` ストリーミング・`SetVolume`/`SetPan`/`SetFrequency`・ソフトクリップ・`[AUDIO][STATS]` 検証）
 
 ### 2. コア & テストランナーのビルド・実行
 
@@ -151,7 +153,7 @@ AetherWin/
 ├── tests/
 │   ├── CMakeLists.txt
 │   ├── build_fixtures.ps1          # 32bit/64bit 実 .exe フィクスチャビルドスクリプト
-│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c, d3d8_device_test.c, diag_log_test.c, d3d8_render_test.c, fpu_d3d8_fix_test.c, d3d8_3d_input_test.c, d3d8_frame_dump_test.c
+│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c, d3d8_device_test.c, diag_log_test.c, d3d8_render_test.c, fpu_d3d8_fix_test.c, d3d8_3d_input_test.c, d3d8_frame_dump_test.c, d3d8_tex_audio_test.c
 │   └── test_runner.cpp             # M1〜M3 + CRT 初期化 + D3D8 ABI/描画 + 診断ログ Headless 自動検証スイート
 ├── ios/
 │   ├── project.yml                 # XcodeGen 定義（iOS 17.0+ ARM64）

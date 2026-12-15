@@ -92,4 +92,10 @@ if (Test-Path "$fixturesDir\d3d8_frame_dump_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_frame_dump_test_x86.exe`" /Fo:`"$OutDir\d3d8_frame_dump_test_x86.obj`" `"$fixturesDir\d3d8_frame_dump_test.c`" kernel32.lib"
 }
 
+# D3D8 TEXTURE0 / Backbuffer Dirty / Fog & DirectSound8 Streaming / Notify / Volume test x86 (/MT)
+if (Test-Path "$fixturesDir\d3d8_tex_audio_test.c") {
+    Write-Output "Building d3d8_tex_audio_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_tex_audio_test_x86.exe`" /Fo:`"$OutDir\d3d8_tex_audio_test_x86.obj`" `"$fixturesDir\d3d8_tex_audio_test.c`" kernel32.lib user32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

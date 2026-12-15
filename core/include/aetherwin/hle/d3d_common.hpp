@@ -58,6 +58,7 @@ constexpr uint32_t kD3dRsFogTableMode = 35;
 constexpr uint32_t kD3dRsFogStart = 36;
 constexpr uint32_t kD3dRsFogEnd = 37;
 constexpr uint32_t kD3dRsFogDensity = 38;
+constexpr uint32_t kD3dRsRangeFogEnable = 48;
 constexpr uint32_t kD3dRsTextureFactor = 60;
 constexpr uint32_t kD3dRsLighting = 137;
 constexpr uint32_t kD3dRsFogVertexMode = 140;
@@ -79,6 +80,15 @@ constexpr uint32_t kD3dTssAlphaArg1 = 5;
 constexpr uint32_t kD3dTssAlphaArg2 = 6;
 constexpr uint32_t kD3dTssAddressU = 13;
 constexpr uint32_t kD3dTssAddressV = 14;
+constexpr uint32_t kD3dTssTextureTransformFlags = 24;
+
+// D3DTEXTURETRANSFORMFLAGS constants
+constexpr uint32_t kD3dTtffDisable = 0;
+constexpr uint32_t kD3dTtffCount1 = 1;
+constexpr uint32_t kD3dTtffCount2 = 2;
+constexpr uint32_t kD3dTtffCount3 = 3;
+constexpr uint32_t kD3dTtffCount4 = 4;
+constexpr uint32_t kD3dTtffProjected = 256;
 
 struct D3DTextureImpl {
     uint32_t width = 0;
@@ -216,10 +226,15 @@ public:
     static void ScreenToMetalNdc(float x, float y, uint32_t width, uint32_t height,
                                  float& out_ndc_x, float& out_ndc_y);
     static void TransformPoint3D(const std::array<float, 16>& mvp, float x, float y, float z, float out[4]);
+    static void TransformTexCoord2D(const std::array<float, 16>& tex_mat, uint32_t ttff_flags,
+                                    float u, float v, float& out_u, float& out_v);
+    static float ComputeLinearFogFactor(float depth, float fog_start, float fog_end);
 
 private:
     BlendMode ResolveBlendMode() const;
+    std::array<float, 16> ComputeModelView() const;
     std::array<float, 16> ComputeMvp() const;
+    bool IsPerspectiveProjection() const;
     void PopulateCommonDrawState(D3DDrawCommand& cmd) const;
     void EmitBackbufferQuadIfNeeded();
     void Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const char* api_name, uint32_t fvf, uint32_t prim_count);
@@ -243,8 +258,7 @@ private:
     uint32_t bb_h_ = 480;
     std::vector<uint8_t> bb_rgba_;
     TextureHandle bb_tex_handle_ = 0;
-    bool has_backbuffer_content_ = false;
-    bool backbuffer_emitted_this_frame_ = false;
+    bool bb_dirty_ = false;
 
     uint32_t vp_x_ = 0;
     uint32_t vp_y_ = 0;
@@ -299,7 +313,7 @@ private:
     std::array<float, 16> world_mat_{};
     std::array<float, 16> view_mat_{};
     std::array<float, 16> proj_mat_{};
-    std::array<float, 16> tex0_mat_{};
+    std::array<std::array<float, 16>, 8> tex_mats_{};
 };
 
 }  // namespace hle

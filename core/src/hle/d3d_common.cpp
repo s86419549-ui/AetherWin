@@ -218,7 +218,9 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
     world_mat_ = IdentityMatrix();
     view_mat_ = IdentityMatrix();
     proj_mat_ = IdentityMatrix();
-    tex0_mat_ = IdentityMatrix();
+    for (auto& tm : tex_mats_) {
+        tm = IdentityMatrix();
+    }
     render_states_[kD3dRsAlphaBlendEnable] = 0;
     render_states_[kD3dRsSrcBlend] = 5;   // D3DBLEND_SRCALPHA
     render_states_[kD3dRsDestBlend] = 6;  // D3DBLEND_INVSRCALPHA
@@ -230,6 +232,7 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
     render_states_[kD3dRsFogStart] = 0U;
     render_states_[kD3dRsFogEnd] = F32ToBits(1.0f);
     render_states_[kD3dRsFogDensity] = F32ToBits(1.0f);
+    render_states_[kD3dRsRangeFogEnable] = 0;
     render_states_[kD3dRsFogVertexMode] = 0;
     render_states_[kD3dRsZEnable] = 1;
     render_states_[kD3dRsZWriteEnable] = 1;
@@ -243,6 +246,9 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
     tss_states_[0][kD3dTssAlphaArg2] = 1;  // D3DTA_CURRENT
     tss_states_[0][kD3dTssAddressU] = 1;   // D3DTADDRESS_WRAP
     tss_states_[0][kD3dTssAddressV] = 1;   // D3DTADDRESS_WRAP
+    for (auto& tss : tss_states_) {
+        tss[kD3dTssTextureTransformFlags] = kD3dTtffDisable;
+    }
     sampler_addr_u_.fill(1);
     sampler_addr_v_.fill(1);
     bb_rgba_.assign(static_cast<size_t>(bb_w_) * bb_h_ * 4, 0);
@@ -262,7 +268,7 @@ void D3DDeviceState::ResizeBackbuffer(uint32_t w, uint32_t h) {
         }
         rb->Init(bb_w_, bb_h_);
     }
-    has_backbuffer_content_ = false;
+    bb_dirty_ = false;
     SetViewport(0, 0, bb_w_, bb_h_, vp_min_z_, vp_max_z_);
 }
 
@@ -299,7 +305,7 @@ void D3DDeviceState::BlitRgbaToBackbuffer(const uint8_t* src_rgba, uint32_t src_
         }
     }
 
-    has_backbuffer_content_ = true;
+    bb_dirty_ = true;
     if (auto* rb = emu_.RenderBackend()) {
         if (bb_tex_handle_ == 0) {
             bb_tex_handle_ = rb->CreateTexture(bb_w_, bb_h_);
@@ -476,10 +482,10 @@ void D3DDeviceState::DumpDrawCall(const char* api_name, uint32_t prim_type, uint
                   cmd.fog_table_mode, cmd.fog_vertex_mode, cmd.fog_density, cmd.texture_factor);
     EmitFrameDumpLine(rs);
 
-    char tss[384];
+    char tss[416];
     std::snprintf(tss, sizeof(tss),
                   "  TSS0: COLOROP=%u(%s) ARG1=%u(%s) ARG2=%u(%s) ALPHAOP=%u(%s) AARG1=%u(%s) AARG2=%u(%s) "
-                  "ADDRU=%u(%s) ADDRV=%u(%s) VP=(%u,%u,%ux%u,%.2f..%.2f)",
+                  "ADDRU=%u(%s) ADDRV=%u(%s) TEXXF=%u VP=(%u,%u,%ux%u,%.2f..%.2f)",
                   cmd.color_op, TssOpName(cmd.color_op),
                   cmd.color_arg1, TssArgName(cmd.color_arg1).c_str(),
                   cmd.color_arg2, TssArgName(cmd.color_arg2).c_str(),
@@ -488,6 +494,7 @@ void D3DDeviceState::DumpDrawCall(const char* api_name, uint32_t prim_type, uint
                   cmd.alpha_arg2, TssArgName(cmd.alpha_arg2).c_str(),
                   cmd.address_u, AddressModeName(cmd.address_u),
                   cmd.address_v, AddressModeName(cmd.address_v),
+                  cmd.tex0_transform_flags,
                   cmd.viewport_x, cmd.viewport_y, cmd.viewport_width, cmd.viewport_height,
                   cmd.viewport_min_z, cmd.viewport_max_z);
     EmitFrameDumpLine(tss);
@@ -530,7 +537,7 @@ void D3DDeviceState::DumpDrawCall(const char* api_name, uint32_t prim_type, uint
 }
 
 void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
-    if (!has_backbuffer_content_ || backbuffer_emitted_this_frame_ || bb_tex_handle_ == 0) return;
+    if (!bb_dirty_ || bb_tex_handle_ == 0) return;
     auto* rb = emu_.RenderBackend();
     if (!rb) return;
     if (!frame_begun_) {
@@ -566,6 +573,8 @@ void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
     cmd.backbuffer_width = bb_w_;
     cmd.backbuffer_height = bb_h_;
     cmd.mvp = IdentityMatrix();
+    cmd.mv = IdentityMatrix();
+    cmd.tex0_matrix = IdentityMatrix();
 
     const float fw = static_cast<float>(bb_w_);
     const float fh = static_cast<float>(bb_h_);
@@ -576,7 +585,7 @@ void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
     cmd.vertices = {v0, v1, v2, v3};
     cmd.indices = {0, 1, 2, 1, 3, 2};
     rb->SubmitDrawCommand(cmd);
-    backbuffer_emitted_this_frame_ = true;
+    bb_dirty_ = false;
     ++frame_draw_calls_;
     ++frame_rhw_draw_calls_;
     ++frame_internal_bb_draws_;
@@ -646,9 +655,8 @@ void D3DDeviceState::SetTransform(uint32_t state, const std::array<float, 16>& m
     if (state == 2) view_mat_ = mat;                       // D3DTS_VIEW
     else if (state == 3) proj_mat_ = mat;                  // D3DTS_PROJECTION
     else if (state == 256 || state == 0) world_mat_ = mat; // D3DTS_WORLD
-    else if (state == 16) {
-        tex0_mat_ = mat;
-        LogD3DStub("D3DDevice::SetTransform(TEXTURE0)", "texture matrix transform not applied in shader");
+    else if (state >= 16 && state <= 23) {
+        tex_mats_[state - 16] = mat;
     } else {
         LogD3DStub("D3DDevice::SetTransform(" + TransformTypeName(state) + ")",
                    "transform state not applied in shader");
@@ -662,9 +670,9 @@ void D3DDeviceState::MultiplyTransform(uint32_t state, const std::array<float, 1
     if (state == 2) view_mat_ = MulMatrix(mat, view_mat_);
     else if (state == 3) proj_mat_ = MulMatrix(mat, proj_mat_);
     else if (state == 256 || state == 0) world_mat_ = MulMatrix(mat, world_mat_);
-    else if (state == 16) {
-        tex0_mat_ = MulMatrix(mat, tex0_mat_);
-        LogD3DStub("D3DDevice::MultiplyTransform(TEXTURE0)", "texture matrix transform not applied in shader");
+    else if (state >= 16 && state <= 23) {
+        uint32_t stage = state - 16;
+        tex_mats_[stage] = MulMatrix(mat, tex_mats_[stage]);
     } else {
         LogD3DStub("D3DDevice::MultiplyTransform(" + TransformTypeName(state) + ")",
                    "transform state not applied in shader");
@@ -677,7 +685,7 @@ void D3DDeviceState::MultiplyTransform(uint32_t state, const std::array<float, 1
 std::array<float, 16> D3DDeviceState::GetTransform(uint32_t state) const {
     if (state == 2) return view_mat_;
     if (state == 3) return proj_mat_;
-    if (state == 16) return tex0_mat_;
+    if (state >= 16 && state <= 23) return tex_mats_[state - 16];
     return world_mat_;
 }
 
@@ -801,9 +809,9 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
                              eff_rects[0].w == bb_w_ && eff_rects[0].h == bb_h_);
 
     // Start-of-frame full-screen clear: configure the render pass loadAction directly.
-    if (is_full_bb && frame_draw_calls_ == 0 && !backbuffer_emitted_this_frame_) {
+    if (is_full_bb && frame_draw_calls_ == 0) {
         if ((flags & 1U) != 0) {
-            has_backbuffer_content_ = false;
+            bb_dirty_ = false;
             std::fill(bb_rgba_.begin(), bb_rgba_.end(), 0);
         }
         auto* rb = emu_.RenderBackend();
@@ -825,9 +833,9 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
         }
     }
 
-    if ((flags & 1U) != 0 && has_backbuffer_content_) {
+    if ((flags & 1U) != 0 && bb_dirty_) {
         if (is_full_bb) {
-            has_backbuffer_content_ = false;
+            bb_dirty_ = false;
             std::fill(bb_rgba_.begin(), bb_rgba_.end(), 0);
         } else {
             EmitBackbufferQuadIfNeeded();
@@ -925,9 +933,7 @@ void D3DDeviceState::NotifyTextureCreated(uint32_t width, uint32_t height, uint3
 }
 
 void D3DDeviceState::Present() {
-    if (has_backbuffer_content_ && !backbuffer_emitted_this_frame_) {
-        EmitBackbufferQuadIfNeeded();
-    }
+    EmitBackbufferQuadIfNeeded();
     ++present_count_;
     if (dump_active_this_frame_) {
         EmitFrameDumpLine("Present(frame=" + std::to_string(present_count_) + ")");
@@ -993,7 +999,6 @@ void D3DDeviceState::Present() {
         }
     }
     frame_begun_ = false;
-    backbuffer_emitted_this_frame_ = false;
     frame_draw_calls_ = 0;
     frame_rhw_draw_calls_ = 0;
     frame_3d_draw_calls_ = 0;
@@ -1012,6 +1017,7 @@ void D3DDeviceState::Present() {
     }
     PumpDirectSoundFrame(emu_, 735);  // ~44100Hz / 60fps
     emu_.AdvanceVirtualClockMs(16);
+    emu_.StepCooperativeTasks();
     emu_.NotifyFrameBoundary();
 }
 
@@ -1034,8 +1040,19 @@ BlendMode D3DDeviceState::ResolveBlendMode() const {
     return BlendMode::AlphaBlend;
 }
 
+std::array<float, 16> D3DDeviceState::ComputeModelView() const {
+    return MulMatrix(world_mat_, view_mat_);
+}
+
 std::array<float, 16> D3DDeviceState::ComputeMvp() const {
     return MulMatrix(MulMatrix(world_mat_, view_mat_), proj_mat_);
+}
+
+bool D3DDeviceState::IsPerspectiveProjection() const {
+    return std::fabs(proj_mat_[3]) > 1e-6f ||
+           std::fabs(proj_mat_[7]) > 1e-6f ||
+           std::fabs(proj_mat_[11]) > 1e-6f ||
+           std::fabs(proj_mat_[15] - 1.0f) > 1e-5f;
 }
 
 uint32_t D3DDeviceState::ComputeVertexCount(uint32_t prim_type, uint32_t prim_count) {
@@ -1223,6 +1240,11 @@ void D3DDeviceState::PopulateCommonDrawState(D3DDrawCommand& cmd) const {
     cmd.backbuffer_width = bb_w_;
     cmd.backbuffer_height = bb_h_;
     cmd.mvp = ComputeMvp();
+    cmd.mv = ComputeModelView();
+    cmd.tex0_matrix = tex_mats_[0];
+    cmd.tex0_transform_flags = GetTextureStageState(0, kD3dTssTextureTransformFlags);
+    cmd.is_perspective = IsPerspectiveProjection();
+    cmd.range_fog_enable = GetRenderState(kD3dRsRangeFogEnable) != 0;
 }
 
 void D3DDeviceState::Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const char* api_name,
@@ -1722,6 +1744,52 @@ void D3DDeviceState::TransformPoint3D(const std::array<float, 16>& mvp, float x,
     for (int col = 0; col < 4; ++col) {
         out[col] = x * mvp[0 + col] + y * mvp[4 + col] + z * mvp[8 + col] + mvp[12 + col];
     }
+}
+
+void D3DDeviceState::TransformTexCoord2D(const std::array<float, 16>& tex_mat, uint32_t ttff_flags,
+                                        float u, float v, float& out_u, float& out_v) {
+    const uint32_t count = ttff_flags & 0xFFU;
+    if (count == 0) {
+        out_u = u;
+        out_v = v;
+        return;
+    }
+    const bool projected = (ttff_flags & kD3dTtffProjected) != 0;
+    const float tx = u * tex_mat[0] + v * tex_mat[4] + tex_mat[8];
+    const float ty = u * tex_mat[1] + v * tex_mat[5] + tex_mat[9];
+    const float tz = u * tex_mat[2] + v * tex_mat[6] + tex_mat[10];
+    const float tw = u * tex_mat[3] + v * tex_mat[7] + tex_mat[11];
+    if (count == kD3dTtffCount1) {
+        out_u = tx;
+        out_v = 0.0f;
+    } else if (count == kD3dTtffCount2) {
+        out_u = tx;
+        out_v = ty;
+    } else if (count == kD3dTtffCount3) {
+        if (projected && std::fabs(tz) > 1e-6f) {
+            out_u = tx / tz;
+            out_v = ty / tz;
+        } else {
+            out_u = tx;
+            out_v = ty;
+        }
+    } else {
+        if (projected && std::fabs(tw) > 1e-6f) {
+            out_u = tx / tw;
+            out_v = ty / tw;
+        } else {
+            out_u = tx;
+            out_v = ty;
+        }
+    }
+}
+
+float D3DDeviceState::ComputeLinearFogFactor(float depth, float fog_start, float fog_end) {
+    const float range = fog_end - fog_start;
+    if (std::fabs(range) < 1e-5f) {
+        return (depth <= fog_start) ? 1.0f : 0.0f;
+    }
+    return std::clamp((fog_end - depth) / range, 0.0f, 1.0f);
 }
 
 }  // namespace aetherwin::hle

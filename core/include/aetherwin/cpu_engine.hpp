@@ -20,6 +20,7 @@ enum class RunStopReason : uint8_t {
     ReachedUntil,
     StubCall,
     Stopped,
+    SliceLimit,
     Fault,
 };
 
@@ -46,7 +47,7 @@ public:
 
     bool SetupEnvironment(uint64_t image_base, uint64_t stub_base, uint64_t stub_size, uint64_t return_sentinel);
 
-    RunStopReason RunUntil(uint64_t start_ip, uint64_t until_ip);
+    RunStopReason RunUntil(uint64_t start_ip, uint64_t until_ip, size_t max_insns = 0);
     void RequestStop();
 
     std::optional<uint32_t> PendingStubId() const noexcept { return pending_stub_id_; }

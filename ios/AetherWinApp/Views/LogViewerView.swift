@@ -6,6 +6,7 @@ enum LogFilterCategory: String, CaseIterable, Identifiable {
     case warnErr = "WARN+ERR"
     case vfs = "VFS"
     case d3d = "D3D"
+    case audio = "AUDIO"
     case input = "INPUT"
 
     var id: String { rawValue }
@@ -52,6 +53,10 @@ struct LogViewerView: View {
         case .d3d:
             return lines.filter { line in
                 line.contains("[D3D]") || line.contains("[D3D8]") || line.contains("[D3D9]")
+            }
+        case .audio:
+            return lines.filter { line in
+                line.contains("[AUDIO]")
             }
         case .input:
             return lines.filter { line in
@@ -229,7 +234,7 @@ struct LogViewerView: View {
            line.contains("[HLE][MISS]") || line.contains("[D3D][STUB]") {
             return .orange
         }
-        if line.contains("[BOOT]") || line.contains("[D3D") || line.contains("[INPUT]") || line.contains("[EXIT]") {
+        if line.contains("[BOOT]") || line.contains("[D3D") || line.contains("[AUDIO]") || line.contains("[INPUT]") || line.contains("[EXIT]") {
             return .cyan
         }
         return .primary

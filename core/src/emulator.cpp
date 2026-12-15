@@ -20,6 +20,16 @@
 
 namespace aetherwin {
 
+namespace {
+
+struct CallDepthGuard {
+    uint32_t& depth;
+    explicit CallDepthGuard(uint32_t& d) : depth(d) { ++depth; }
+    ~CallDepthGuard() { --depth; }
+};
+
+}  // namespace
+
 Emulator::Emulator() {
     tls_allocated_.assign(128, false);
     tls_values_.assign(128, 0);
@@ -79,6 +89,11 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     diag_summary_emitted_ = false;
     exit_dump_emitted_ = false;
     d3d_frame_dump_requested_.store(false, std::memory_order_release);
+    next_tid_ = 1002;
+    call_depth_ = 0;
+    worker_yielded_ = false;
+    active_worker_.reset();
+    guest_threads_.clear();
     dispatcher_.Reset();
     std::fill(tls_allocated_.begin(), tls_allocated_.end(), false);
     std::fill(tls_values_.begin(), tls_values_.end(), 0);
@@ -263,6 +278,9 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
             if (!running_) break;
         }
     }
+    if (!exited_ && !faulted_ && !d3d_device_active_) {
+        StepCooperativeTasks();
+    }
     return !faulted_;
 }
 
@@ -275,6 +293,7 @@ uint64_t Emulator::CallGuestFunction(uint64_t addr, const std::vector<uint64_t>&
     if (addr == 0 || faulted_) {
         return 0;
     }
+    CallDepthGuard guard(call_depth_);
     CpuContextSnapshot saved = cpu_.SaveContext();
     uint64_t sentinel = GetReturnSentinel();
     uint64_t sp = cpu_.GetSP();
@@ -340,6 +359,277 @@ uint64_t Emulator::CallGuestFunction(uint64_t addr, const std::vector<uint64_t>&
 
     cpu_.RestoreContext(saved);
     return result;
+}
+
+void Emulator::SetTebThreadId(uint32_t tid) {
+    if (loaded_image_.arch == Arch::X86_64) {
+        memory_.WriteU32(layout64::kTebAddr + 0x48, tid);
+    } else {
+        memory_.WriteU32(layout32::kTebAddr + 0x24, tid);
+    }
+}
+
+std::shared_ptr<GuestThread> Emulator::CreateGuestThread(uint64_t start_addr, uint64_t param,
+                                                         uint32_t creation_flags, uint32_t& out_tid) {
+    constexpr uint64_t kWorkerStackSize = 0x40000ULL;  // 256 KB
+    uint64_t stack_base = memory_.AllocateVirtual(0, kWorkerStackSize, UC_PROT_READ | UC_PROT_WRITE, true);
+    if (stack_base == 0) {
+        out_tid = 0;
+        return nullptr;
+    }
+    auto th = std::make_shared<GuestThread>();
+    th->tid = next_tid_++;
+    th->start_addr = start_addr;
+    th->param = param;
+    th->stack_base = stack_base;
+    th->stack_size = kWorkerStackSize;
+    th->suspended = (creation_flags & 0x00000004U) != 0;  // CREATE_SUSPENDED
+    th->handle = handles_.Allocate(HandleKind::Thread, th);
+    out_tid = th->tid;
+    guest_threads_.push_back(th);
+    return th;
+}
+
+bool Emulator::HasActiveGuestThreads() const noexcept {
+    for (const auto& th : guest_threads_) {
+        if (th && !th->exited && !th->suspended) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Emulator::CheckHandleSignaled(uint64_t handle, bool consume) {
+    if (auto ev = handles_.Get<hle::SyncEvent>(handle, HandleKind::Event)) {
+        if (!ev->signaled.load(std::memory_order_acquire)) {
+            return false;
+        }
+        if (consume && !ev->manual_reset) {
+            ev->signaled.store(false, std::memory_order_release);
+        }
+        return true;
+    }
+    if (auto th = handles_.Get<GuestThread>(handle, HandleKind::Thread)) {
+        return th->exited;
+    }
+    if (auto mtx = handles_.Get<hle::SyncMutex>(handle, HandleKind::Mutex)) {
+        (void)mtx;
+        return true;
+    }
+    return true;
+}
+
+bool Emulator::TrySatisfyWait(const std::vector<uint64_t>& handles, bool wait_all,
+                              bool check_msg_queue, size_t msg_count, uint64_t& out_ret) {
+    if (handles.empty()) {
+        if (check_msg_queue && msg_count > 0) {
+            out_ret = 0;  // WAIT_OBJECT_0 + nCount(0)
+            return true;
+        }
+        return false;
+    }
+    if (wait_all) {
+        for (uint64_t h : handles) {
+            if (!CheckHandleSignaled(h, false)) {
+                return false;
+            }
+        }
+        if (check_msg_queue && msg_count == 0) {
+            // For MsgWaitForMultipleObjects with fWaitAll=TRUE, Win32 also checks input queue if wake_mask!=0,
+            // wait: if all objects are signaled and queue empty, still check objects vs queue:
+            // actually Win32 MWMO_WAITALL waits for all objects AND an input event; for Touhou/standard
+            // workers wait_all is FALSE. If wait_all is TRUE and handles are all signaled, allow wake.
+        }
+        for (uint64_t h : handles) {
+            CheckHandleSignaled(h, true);
+        }
+        out_ret = 0;  // WAIT_OBJECT_0
+        return true;
+    }
+
+    for (size_t i = 0; i < handles.size(); ++i) {
+        if (CheckHandleSignaled(handles[i], true)) {
+            out_ret = static_cast<uint64_t>(i);
+            return true;
+        }
+    }
+    if (check_msg_queue && msg_count > 0) {
+        out_ret = static_cast<uint64_t>(handles.size());
+        return true;
+    }
+    return false;
+}
+
+void Emulator::SuspendCurrentWorker(ThreadWaitKind kind, std::vector<uint64_t> wait_handles,
+                                      bool wait_all, uint32_t wake_mask, uint64_t timeout_ms) {
+    if (!active_worker_) return;
+    active_worker_->wait_kind = kind;
+    active_worker_->wait_handles = std::move(wait_handles);
+    active_worker_->wait_all = wait_all;
+    active_worker_->wake_mask = wake_mask;
+    if (timeout_ms == 0xFFFFFFFFULL) {
+        active_worker_->deadline_ms = UINT64_MAX;
+    } else {
+        active_worker_->deadline_ms = GetTickCount64() + timeout_ms;
+    }
+    worker_yielded_ = true;
+}
+
+void Emulator::ExitCurrentWorker(uint32_t exit_code) {
+    if (!active_worker_) return;
+    active_worker_->exit_code = exit_code;
+    active_worker_->exited = true;
+    active_worker_->wait_kind = ThreadWaitKind::None;
+    worker_yielded_ = true;
+}
+
+bool Emulator::PostGuestThreadMessage(uint32_t tid, uint32_t message, uint64_t wparam, uint64_t lparam) {
+    for (auto& th : guest_threads_) {
+        if (th && th->tid == tid && !th->exited) {
+            th->msg_queue.push_back(GuestMsg{0, message, wparam, lparam});
+            return true;
+        }
+    }
+    return false;
+}
+
+void Emulator::RunWorkerSlice(const std::shared_ptr<GuestThread>& th) {
+    if (!th || th->exited || th->suspended || exited_ || faulted_) return;
+
+    CallDepthGuard guard(call_depth_);
+    CpuContextSnapshot main_ctx = cpu_.SaveContext();
+    active_worker_ = th;
+    worker_yielded_ = false;
+    SetTebThreadId(th->tid);
+
+    uint64_t sentinel = GetReturnSentinel();
+    if (!th->started) {
+        th->started = true;
+        if (loaded_image_.arch == Arch::X86_64) {
+            uint64_t rsp = ((th->stack_base + th->stack_size - 48ULL) & ~0xFULL) - 8ULL;
+            memory_.WriteU64(rsp, sentinel);
+            cpu_.SetSP(rsp);
+            cpu_.SetReg(UC_X86_REG_RCX, th->param);
+            cpu_.SetIP(th->start_addr);
+        } else {
+            uint64_t esp = th->stack_base + th->stack_size - 16ULL;
+            memory_.WriteU32(esp, static_cast<uint32_t>(sentinel));
+            memory_.WriteU32(esp + 4, static_cast<uint32_t>(th->param));
+            cpu_.SetSP(esp);
+            cpu_.SetIP(th->start_addr);
+        }
+    } else {
+        cpu_.RestoreContext(th->saved_ctx);
+        if (th->has_pending_ret) {
+            th->has_pending_ret = false;
+            if (loaded_image_.arch == Arch::X86_64) {
+                cpu_.SetReg(UC_X86_REG_RAX, th->pending_ret);
+            } else {
+                cpu_.SetReg(UC_X86_REG_EAX, static_cast<uint32_t>(th->pending_ret));
+            }
+        }
+    }
+
+    constexpr uint32_t kMaxWorkerSteps = 256;
+    constexpr size_t kInsnsPerStep = 200000;
+    for (uint32_t step = 0; step < kMaxWorkerSteps && !worker_yielded_ && !th->exited && !exited_ && !faulted_; ++step) {
+        uint64_t ip = cpu_.GetIP();
+        if (ip == sentinel) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            th->exit_code = static_cast<uint32_t>(ret);
+            th->exited = true;
+            break;
+        }
+        RunStopReason reason = cpu_.RunUntil(ip, sentinel, kInsnsPerStep);
+        if (reason == RunStopReason::StubCall) {
+            auto stub_id = cpu_.PendingStubId();
+            cpu_.ClearPendingStub();
+            if (!stub_id.has_value() || !dispatcher_.DispatchStub(*stub_id, *this, cpu_, memory_)) {
+                faulted_ = true;
+                EmitDiagnosticSummary();
+                break;
+            }
+        } else if (reason == RunStopReason::ReachedUntil) {
+            uint64_t ret = (loaded_image_.arch == Arch::X86_64)
+                               ? cpu_.GetReg(UC_X86_REG_RAX)
+                               : cpu_.GetReg(UC_X86_REG_EAX);
+            th->exit_code = static_cast<uint32_t>(ret);
+            th->exited = true;
+            break;
+        } else if (reason == RunStopReason::SliceLimit) {
+            break;
+        } else if (reason == RunStopReason::Fault) {
+            faulted_ = true;
+            EmitDiagnosticSummary();
+            break;
+        } else if (reason == RunStopReason::Stopped) {
+            if (!running_) break;
+        }
+    }
+
+    if (!th->exited && !exited_ && !faulted_) {
+        th->saved_ctx = cpu_.SaveContext();
+    }
+
+    active_worker_.reset();
+    worker_yielded_ = false;
+    SetTebThreadId(1001U);
+    cpu_.RestoreContext(main_ctx);
+}
+
+void Emulator::StepCooperativeTasks() {
+    if (active_worker_ || call_depth_ > 0 || exited_ || faulted_) {
+        return;
+    }
+    hle::StepMultimediaTimers(*this);
+    if (guest_threads_.empty()) {
+        return;
+    }
+
+    std::vector<std::shared_ptr<GuestThread>> snapshot = guest_threads_;
+    uint64_t now_ms = GetTickCount64();
+    for (const auto& th : snapshot) {
+        if (!th || th->exited || th->suspended || exited_ || faulted_) continue;
+        if (th->wait_kind == ThreadWaitKind::Sleep) {
+            if (now_ms < th->deadline_ms) continue;
+            th->wait_kind = ThreadWaitKind::None;
+            th->has_pending_ret = true;
+            th->pending_ret = 0;
+        } else if (th->wait_kind == ThreadWaitKind::WaitObjects) {
+            uint64_t ret = 0;
+            if (TrySatisfyWait(th->wait_handles, th->wait_all, false, 0, ret)) {
+                th->wait_kind = ThreadWaitKind::None;
+                th->wait_handles.clear();
+                th->has_pending_ret = true;
+                th->pending_ret = ret;
+            } else if (th->deadline_ms != UINT64_MAX && now_ms >= th->deadline_ms) {
+                th->wait_kind = ThreadWaitKind::None;
+                th->wait_handles.clear();
+                th->has_pending_ret = true;
+                th->pending_ret = 0x102ULL;  // WAIT_TIMEOUT
+            } else {
+                continue;
+            }
+        } else if (th->wait_kind == ThreadWaitKind::MsgWaitObjects) {
+            uint64_t ret = 0;
+            if (TrySatisfyWait(th->wait_handles, th->wait_all, true, th->msg_queue.size(), ret)) {
+                th->wait_kind = ThreadWaitKind::None;
+                th->wait_handles.clear();
+                th->has_pending_ret = true;
+                th->pending_ret = ret;
+            } else if (th->deadline_ms != UINT64_MAX && now_ms >= th->deadline_ms) {
+                th->wait_kind = ThreadWaitKind::None;
+                th->wait_handles.clear();
+                th->has_pending_ret = true;
+                th->pending_ret = 0x102ULL;  // WAIT_TIMEOUT
+            } else {
+                continue;
+            }
+        }
+        RunWorkerSlice(th);
+    }
 }
 
 void Emulator::NotifyExitProcess(uint32_t exit_code) {

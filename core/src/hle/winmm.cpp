@@ -8,6 +8,7 @@
 #include <memory>
 
 #include "aetherwin/emulator.hpp"
+#include "aetherwin/hle/kernel32.hpp"
 
 namespace aetherwin::hle {
 
@@ -23,6 +24,30 @@ struct WinmmJoyTraceState {
     std::array<uint32_t, 4> last_pov{};
     std::array<uint32_t, 4> last_btns{};
 };
+
+struct MultimediaTimer {
+    uint32_t id = 0;
+    uint32_t delay_ms = 16;
+    uint32_t fu_event = 0;
+    uint64_t callback_or_event = 0;
+    uint64_t dw_user = 0;
+    uint64_t next_fire_ms = 0;
+    bool active = true;
+};
+
+struct WinmmTimerState {
+    uint32_t next_id = 1;
+    std::vector<MultimediaTimer> timers;
+};
+
+std::shared_ptr<WinmmTimerState> GetTimerState(Emulator& emu) {
+    auto st = emu.GetStateObject<WinmmTimerState>("winmm_timers");
+    if (!st) {
+        st = std::make_shared<WinmmTimerState>();
+        emu.SetStateObject("winmm_timers", st);
+    }
+    return st;
+}
 
 std::shared_ptr<WinmmJoyTraceState> GetJoyTraceState(Emulator& emu) {
     auto st = emu.GetStateObject<WinmmJoyTraceState>("winmm_joy_trace");
@@ -96,8 +121,34 @@ void RegisterWinmm(Emulator& emu) {
         ctx.Memory().WriteU32(ptc + 4, 1000000);  // wPeriodMax
         return 0;
     });
-    d.Register("winmm.dll", "timeSetEvent", CallingConv::Stdcall, 5, [](HleContext&) -> uint64_t { return 1; });
-    d.Register("winmm.dll", "timeKillEvent", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("winmm.dll", "timeSetEvent", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint32_t delay = std::max<uint32_t>(1, static_cast<uint32_t>(ctx.Arg(0)));
+        uint64_t cb_or_evt = ctx.Arg(2);
+        uint64_t dw_user = ctx.Arg(3);
+        uint32_t fu_event = static_cast<uint32_t>(ctx.Arg(4));
+        auto st = GetTimerState(ctx.GetEmulator());
+        MultimediaTimer t{};
+        t.id = st->next_id++;
+        t.delay_ms = delay;
+        t.fu_event = fu_event;
+        t.callback_or_event = cb_or_evt;
+        t.dw_user = dw_user;
+        t.next_fire_ms = ctx.GetEmulator().GetTickCount64() + delay;
+        t.active = true;
+        st->timers.push_back(t);
+        return t.id;
+    });
+    d.Register("winmm.dll", "timeKillEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t id = static_cast<uint32_t>(ctx.Arg(0));
+        auto st = GetTimerState(ctx.GetEmulator());
+        for (auto& t : st->timers) {
+            if (t.id == id) {
+                t.active = false;
+                return 0;  // TIMERR_NOERROR
+            }
+        }
+        return 0;
+    });
 
     d.Register("winmm.dll", "midiOutOpen", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
         uint64_t lphmo = ctx.Arg(0);
@@ -226,6 +277,36 @@ void RegisterWinmm(Emulator& emu) {
         }
         return 0;
     });
+}
+
+void StepMultimediaTimers(Emulator& emu) {
+    auto st = emu.GetStateObject<WinmmTimerState>("winmm_timers");
+    if (!st || st->timers.empty()) return;
+    uint64_t now_ms = emu.GetTickCount64();
+    std::vector<MultimediaTimer> due;
+    for (auto& t : st->timers) {
+        if (!t.active || now_ms < t.next_fire_ms) continue;
+        due.push_back(t);
+        if ((t.fu_event & 0x0001U) != 0) {  // TIME_PERIODIC
+            t.next_fire_ms = now_ms + t.delay_ms;
+        } else {
+            t.active = false;
+        }
+    }
+    for (const auto& t : due) {
+        uint32_t cb_type = t.fu_event & 0x0030U;
+        if (cb_type == 0x0010U || cb_type == 0x0020U) {  // TIME_CALLBACK_EVENT_SET / PULSE
+            if (auto ev = emu.Handles().Get<SyncEvent>(t.callback_or_event, HandleKind::Event)) {
+                ev->signaled.store(true, std::memory_order_release);
+            }
+        } else if (t.callback_or_event != 0) {
+            emu.CallGuestFunction(t.callback_or_event, {t.id, 0, t.dw_user, 0, 0});
+        }
+    }
+    st->timers.erase(
+        std::remove_if(st->timers.begin(), st->timers.end(),
+                       [](const MultimediaTimer& t) { return !t.active; }),
+        st->timers.end());
 }
 
 }  // namespace aetherwin::hle

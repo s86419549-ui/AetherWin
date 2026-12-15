@@ -44,20 +44,6 @@ struct HeapObject {
     uint32_t id = 0;
 };
 
-struct SyncEvent {
-    bool signaled = false;
-    bool manual_reset = false;
-};
-
-struct SyncMutex {
-    bool owned = false;
-};
-
-struct ThreadObj {
-    uint32_t tid = 1002;
-    uint32_t exit_code = 0;
-};
-
 struct Kernel32State {
     uint64_t default_heap_handle = 0x00010001ULL;
     uint64_t cmdline_a_addr = 0;
@@ -65,7 +51,6 @@ struct Kernel32State {
     uint64_t env_w_addr = 0;
     uint64_t env_a_addr = 0;
     uint64_t unhandled_exception_filter = 0;
-    uint32_t next_tid = 1002;
     std::unordered_map<std::string, std::string> env_vars;
 };
 
@@ -76,6 +61,43 @@ std::shared_ptr<Kernel32State> GetK32State(Emulator& emu) {
         emu.SetStateObject("kernel32", s);
     }
     return s;
+}
+
+uint64_t DoWaitForObjects(HleContext& ctx, const std::vector<uint64_t>& handles,
+                          bool wait_all, uint32_t timeout_ms) {
+    auto& emu = ctx.GetEmulator();
+    uint64_t ret = 0;
+    if (emu.IsOnWorkerThread()) {
+        if (emu.TrySatisfyWait(handles, wait_all, false, 0, ret)) {
+            return ret;
+        }
+        if (timeout_ms == 0) {
+            return 0x102ULL;  // WAIT_TIMEOUT
+        }
+        emu.SuspendCurrentWorker(ThreadWaitKind::WaitObjects, handles, wait_all, 0, timeout_ms);
+        return 0x102ULL;
+    }
+
+    if (emu.TrySatisfyWait(handles, wait_all, false, 0, ret)) {
+        return ret;
+    }
+    if (timeout_ms == 0) {
+        return emu.HasActiveGuestThreads() ? 0x102ULL : 0ULL;
+    }
+    const int max_iters = (timeout_ms == 0xFFFFFFFFU)
+                              ? 64
+                              : std::min<int>(64, std::max<int>(1, static_cast<int>(timeout_ms / 16 + 1)));
+    for (int i = 0; i < max_iters; ++i) {
+        emu.StepCooperativeTasks();
+        if (emu.TrySatisfyWait(handles, wait_all, false, 0, ret)) {
+            return ret;
+        }
+        if (!emu.HasActiveGuestThreads()) {
+            break;
+        }
+        emu.AdvanceVirtualClockMs(16);
+    }
+    return emu.HasActiveGuestThreads() ? 0x102ULL : 0ULL;
 }
 
 uint16_t ClassifyCharType1(uint32_t ch) {
@@ -836,9 +858,15 @@ void RegisterKernel32(Emulator& emu) {
 
     d.Register("kernel32.dll", "Sleep", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         uint32_t ms = static_cast<uint32_t>(ctx.Arg(0));
-        ctx.GetEmulator().AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
-        if (!ctx.GetEmulator().IsD3DDeviceActive()) {
-            ctx.GetEmulator().NotifyFrameBoundary();
+        auto& emu = ctx.GetEmulator();
+        if (emu.IsOnWorkerThread()) {
+            emu.SuspendCurrentWorker(ThreadWaitKind::Sleep, {}, false, 0, ms);
+            return 0;
+        }
+        emu.AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
+        emu.StepCooperativeTasks();
+        if (!emu.IsD3DDeviceActive()) {
+            emu.NotifyFrameBoundary();
         }
         return 0;
     });
@@ -1002,7 +1030,9 @@ void RegisterKernel32(Emulator& emu) {
     d.Register("kernel32.dll", "GetCurrentThread", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
         return ctx.Is64Bit() ? 0xFFFFFFFFFFFFFFFEULL : 0xFFFFFFFEULL;
     });
-    d.Register("kernel32.dll", "GetCurrentThreadId", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t { return 1001; });
+    d.Register("kernel32.dll", "GetCurrentThreadId", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
+        return ctx.GetEmulator().CurrentThreadId();
+    });
 
     d.Register("kernel32.dll", "GetCommandLineA", CallingConv::Stdcall, 0, [](HleContext& ctx) -> uint64_t {
         auto st = GetK32State(ctx.GetEmulator());
@@ -1210,41 +1240,113 @@ void RegisterKernel32(Emulator& emu) {
     d.Register("kernel32.dll", "CreateEventA", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
         auto ev = std::make_shared<SyncEvent>();
         ev->manual_reset = ctx.Arg(1) != 0;
-        ev->signaled = ctx.Arg(2) != 0;
+        ev->signaled.store(ctx.Arg(2) != 0, std::memory_order_release);
         return ctx.GetEmulator().Handles().Allocate(HandleKind::Event, ev);
     });
     d.Register("kernel32.dll", "CreateEventW", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
         auto ev = std::make_shared<SyncEvent>();
         ev->manual_reset = ctx.Arg(1) != 0;
-        ev->signaled = ctx.Arg(2) != 0;
+        ev->signaled.store(ctx.Arg(2) != 0, std::memory_order_release);
         return ctx.GetEmulator().Handles().Allocate(HandleKind::Event, ev);
     });
     d.Register("kernel32.dll", "SetEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         if (auto ev = ctx.GetEmulator().Handles().Get<SyncEvent>(ctx.Arg(0), HandleKind::Event)) {
-            ev->signaled = true;
+            ev->signaled.store(true, std::memory_order_release);
             return 1;
         }
         return 0;
     });
     d.Register("kernel32.dll", "ResetEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         if (auto ev = ctx.GetEmulator().Handles().Get<SyncEvent>(ctx.Arg(0), HandleKind::Event)) {
-            ev->signaled = false;
+            ev->signaled.store(false, std::memory_order_release);
             return 1;
         }
         return 0;
     });
-    d.Register("kernel32.dll", "WaitForSingleObject", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t {
-        return 0;  // WAIT_OBJECT_0
+    d.Register("kernel32.dll", "PulseEvent", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        if (auto ev = ctx.GetEmulator().Handles().Get<SyncEvent>(ctx.Arg(0), HandleKind::Event)) {
+            ev->signaled.store(true, std::memory_order_release);
+            return 1;
+        }
+        return 0;
+    });
+    d.Register("kernel32.dll", "WaitForSingleObject", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t h = ctx.Arg(0);
+        uint32_t timeout_ms = static_cast<uint32_t>(ctx.Arg(1));
+        return DoWaitForObjects(ctx, {h}, false, timeout_ms);
+    });
+    d.Register("kernel32.dll", "WaitForMultipleObjects", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint32_t count = static_cast<uint32_t>(ctx.Arg(0));
+        uint64_t p_handles = ctx.Arg(1);
+        bool wait_all = ctx.Arg(2) != 0;
+        uint32_t timeout_ms = static_cast<uint32_t>(ctx.Arg(3));
+        if (count == 0 || !p_handles) return 0xFFFFFFFFULL;
+        uint32_t safe_cnt = std::min<uint32_t>(count, 64);
+        std::vector<uint64_t> handles;
+        handles.reserve(safe_cnt);
+        size_t ptr_sz = ctx.Memory().PointerSize();
+        for (uint32_t i = 0; i < safe_cnt; ++i) {
+            handles.push_back(ctx.Memory().ReadPointer(p_handles + i * ptr_sz));
+        }
+        return DoWaitForObjects(ctx, handles, wait_all, timeout_ms);
     });
 
     d.Register("kernel32.dll", "CreateThread", CallingConv::Stdcall, 6, [](HleContext& ctx) -> uint64_t {
-        auto st = GetK32State(ctx.GetEmulator());
-        auto th = std::make_shared<ThreadObj>();
-        th->tid = st->next_tid++;
+        uint64_t start_addr = ctx.Arg(2);
+        uint64_t param = ctx.Arg(3);
+        uint32_t flags = static_cast<uint32_t>(ctx.Arg(4));
         uint64_t tid_ptr = ctx.Arg(5);
-        if (tid_ptr) ctx.Memory().WriteU32(tid_ptr, th->tid);
-        return ctx.GetEmulator().Handles().Allocate(HandleKind::Thread, th);
+        uint32_t tid = 0;
+        auto th = ctx.GetEmulator().CreateGuestThread(start_addr, param, flags, tid);
+        if (!th) {
+            ctx.GetEmulator().SetLastError(8);
+            return 0;
+        }
+        if (tid_ptr) ctx.Memory().WriteU32(tid_ptr, tid);
+        return th->handle;
     });
+    d.Register("kernel32.dll", "ExitThread", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t code = static_cast<uint32_t>(ctx.Arg(0));
+        if (ctx.GetEmulator().IsOnWorkerThread()) {
+            ctx.GetEmulator().ExitCurrentWorker(code);
+        } else {
+            ctx.GetEmulator().NotifyExitProcess(code);
+        }
+        return 0;
+    });
+    d.Register("kernel32.dll", "SuspendThread", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        if (auto th = ctx.GetEmulator().Handles().Get<GuestThread>(ctx.Arg(0), HandleKind::Thread)) {
+            uint32_t prev = th->suspended ? 1U : 0U;
+            th->suspended = true;
+            return prev;
+        }
+        return 0xFFFFFFFFULL;
+    });
+    d.Register("kernel32.dll", "ResumeThread", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        if (auto th = ctx.GetEmulator().Handles().Get<GuestThread>(ctx.Arg(0), HandleKind::Thread)) {
+            uint32_t prev = th->suspended ? 1U : 0U;
+            th->suspended = false;
+            return prev;
+        }
+        return 0xFFFFFFFFULL;
+    });
+    d.Register("kernel32.dll", "GetExitCodeThread", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        auto th = ctx.GetEmulator().Handles().Get<GuestThread>(ctx.Arg(0), HandleKind::Thread);
+        uint64_t pcode = ctx.Arg(1);
+        if (!th || !pcode) return 0;
+        ctx.Memory().WriteU32(pcode, th->exited ? th->exit_code : 259U /* STILL_ACTIVE */);
+        return 1;
+    });
+    d.Register("kernel32.dll", "TerminateThread", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        if (auto th = ctx.GetEmulator().Handles().Get<GuestThread>(ctx.Arg(0), HandleKind::Thread)) {
+            th->exit_code = static_cast<uint32_t>(ctx.Arg(1));
+            th->exited = true;
+            return 1;
+        }
+        return 0;
+    });
+    d.Register("kernel32.dll", "SetThreadPriority", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("kernel32.dll", "GetThreadPriority", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
 
     d.Register("kernel32.dll", "InitializeSListHead", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
         uint64_t ptr = ctx.Arg(0);
