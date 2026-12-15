@@ -86,4 +86,10 @@ if (Test-Path "$fixturesDir\d3d8_3d_input_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_3d_input_test_x86.exe`" /Fo:`"$OutDir\d3d8_3d_input_test_x86.obj`" `"$fixturesDir\d3d8_3d_input_test.c`" kernel32.lib user32.lib"
 }
 
+# D3D8 Frame Capture ([D3D][DUMP]) & COM Stub ([D3D][STUB]) test x86 (/MT)
+if (Test-Path "$fixturesDir\d3d8_frame_dump_test.c") {
+    Write-Output "Building d3d8_frame_dump_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\d3d8_frame_dump_test_x86.exe`" /Fo:`"$OutDir\d3d8_frame_dump_test_x86.obj`" `"$fixturesDir\d3d8_frame_dump_test.c`" kernel32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

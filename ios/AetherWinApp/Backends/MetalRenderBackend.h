@@ -29,6 +29,7 @@ public:
     void SubmitClear(const D3DClearCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void EndFrameAndPresent() override;
+    RenderFrameStats GetLastFrameStats() const override;
 
 private:
     struct MetalRenderOp {
@@ -54,7 +55,7 @@ private:
     __weak MTKView *mtk_view_ = nil;
     id<MTKViewDelegate> delegate_ = nil;
 
-    std::mutex mu_;
+    mutable std::mutex mu_;
     uint32_t virtual_width_ = 640;
     uint32_t virtual_height_ = 480;
 
@@ -71,6 +72,13 @@ private:
     uint32_t ready_clear_flags_ = 0;
     uint32_t ready_clear_argb_ = 0xFF000000U;
     float ready_clear_z_ = 1.0f;
+
+    RenderFrameStats last_frame_stats_{};
+    uint32_t last_render_pass_count_ = 1;
+    uint32_t last_encoder_count_ = 1;
+    uint32_t last_drawable_width_ = 0;
+    uint32_t last_drawable_height_ = 0;
+    bool last_depth_attached_ = false;
 
     std::unordered_map<uint64_t, id<MTLRenderPipelineState>> pso_cache_;
 };

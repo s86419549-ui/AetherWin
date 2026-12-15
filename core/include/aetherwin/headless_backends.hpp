@@ -35,6 +35,7 @@ public:
     void SubmitClear(const D3DClearCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void EndFrameAndPresent() override;
+    RenderFrameStats GetLastFrameStats() const override;
 
     uint32_t Width() const noexcept { return width_; }
     uint32_t Height() const noexcept { return height_; }
@@ -63,6 +64,9 @@ private:
     uint32_t last_begin_clear_flags_ = 0;
     uint32_t last_begin_clear_argb_ = 0xFF000000U;
     float last_begin_clear_z_ = 1.0f;
+    uint32_t frame_clear_ops_ = 0;
+    uint32_t frame_draw_ops_ = 0;
+    RenderFrameStats last_frame_stats_{};
     std::vector<uint8_t> last_framebuffer_;
     std::vector<std::vector<uint8_t>> fb_history_;
     std::vector<D3DClearCommand> clear_commands_;

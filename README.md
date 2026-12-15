@@ -7,7 +7,7 @@
 
 **AetherWin** は、非脱獄・JIT 有効化済みの iOS デバイス上で **Windows 実行ファイル（PE32 32bit / PE32+ 64bit `.exe`）を OS ブートなしで直接高速実行する** ユーザー空間エミュレータです。
 
-> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化 + FPU/SSE 制御ワード初期化 + D3D8 デバイス/3D・クリア・Z/カリング・フォグ・サーフェス転送・TSS パイプライン + 入力ニュートラル/状態変化トレース + 構造化診断ログ）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **9/9 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）、`.txt` セッションログ自動書き出し・アプリ内ログ共有 UI、および `touchesCancelled` / 非アクティブ時リセット対応の仮想パッドを備え、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
+> **開発・検証状況**: コアエンジン（M1〜M3 + 32bit `/MT` MSVC CRT 初期化 + FPU/SSE 制御ワード初期化 + D3D8 デバイス/3D・クリア・Z/カリング・フォグ・サーフェス転送・TSS パイプライン + 1フレーム完全詳細ダンプ `[D3D][DUMP]`・`[D3D][STUB]` 可視化 + 入力ニュートラル/状態変化トレース + 構造化診断ログ）は Windows 11 ローカル環境において、MSVC でビルドした実 32bit/64bit `.exe` フィクスチャを用いた Headless 自動テスト（`ctest` **10/10 スイート**）にすべて合格しています。iOS アプリ層（M4）は iOS 26/27 TXM（Split-W^X 32MB プール＋StikDebug `universal.js` 連携）、`.txt` セッションログ自動書き出し・手動 1フレーム詳細ダンプ UI・アプリ内ログ共有 UI、および `touchesCancelled` / 非アクティブ時リセット対応の仮想パッドを備え、GitHub Actions（`macos-15` + XcodeGen + `xcodebuild`）により ARM64 未署名 `.ipa` を自動ビルド・リリースします。
 
 ---
 
@@ -15,8 +15,8 @@
 
 - **PE32 (x86) / PE32+ (x86_64) 両対応**: PE ヘッダの `OptionalHeader.Magic` に応じて Unicorn Engine v2（`UC_MODE_32` / `UC_MODE_64`）を自動切り替えし、`.reloc` 再配置・IAT トランポリン解決・TEB/PEB 構築を実行。
 - **iOS 26/27 TXM（Split-W^X）JIT コードキャッシュ対応**: `IOSJITAllocator` が StikDebug `universal.js` 互換プロトコル（`JIT26PrepareRegion` / `JIT26Detach`）で 32 MiB の RX 領域を確保し、`vm_remap` による RW ミラーを生成。Unicorn v2.1.1 側の外部コードキャッシュパッチ（`uc_ios_set_jit_pool` / `uc_tcg_splitwx_diff`）と `sys_dcache_flush` + `sys_icache_invalidate` により TXM 環境でも安全に JIT 実行。
-- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動・システム情報/ロケール/例外 API 含む）・`user32`・`gdi32`（DIB・フォント/テキスト）・`winmm`（タイマー・ジョイスティック・MIDI スタブ）・`ole32`（`CoInitialize`/`CoUninitialize`/`CoCreateInstance`）・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。起動ヘッダ `[BOOT]`・IAT 未実装一覧 `[LOADER]`・`[VFS][MISS]` / `[HLE][MISS]`・D3D 到達/60 フレーム統計・終了/クラッシュ時の全レジスタ＋スタック上位 16 ワード＋直近 64 件 HLE/COM 履歴ダンプに対応。
-- **自動セッションログ & iOS ログ共有 UI**: 起動ごとに `Documents/Logs/<ExeName>_YYYYMMDD_HHMMSS.txt` と `latest.txt` へ同期フラッシュ書き出し（最新 20 件ローテーション）し、ネイティブ例外・シグナル（`SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`）時のバックトレース記録にも対応。ライブラリ画面・ゲーム HUD から `LogViewerView` を開き、カテゴリ別フィルタ（ALL / WARN+ERR / VFS / D3D）・全文コピー・`ShareLink` による `.txt` 共有が可能。
+- **直接 Win32 / Win64 HLE（High-Level Emulation）**: Windows OS イメージや仮想マシンを起動せず、`kernel32`（MSVC 6.0/7.x CRT 起動・システム情報/ロケール/例外 API 含む）・`user32`・`gdi32`（DIB・フォント/テキスト）・`winmm`（タイマー・ジョイスティック・MIDI スタブ）・`ole32`（`CoInitialize`/`CoUninitialize`/`CoCreateInstance`）・`ucrtbase`・`d3d9`・`d3d8`・`dsound`・`dinput8`・`xinput1_4` を C++20 で直接実装。起動ヘッダ `[BOOT]`・IAT 未実装一覧 `[LOADER]`・`[VFS][MISS]` / `[HLE][MISS]`・D3D8 1フレーム完全詳細ダンプ `[D3D][DUMP]`（自動 3D/20+ テクスチャトリガ＋手動トリガ）＆未実装 COM スタブ可視化 `[D3D][STUB]`・終了/クラッシュ時の全レジスタ＋スタック上位 16 ワード＋直近 64 件 HLE/COM 履歴ダンプに対応。
+- **自動セッションログ & iOS ログ共有 UI**: 起動ごとに `Documents/Logs/<ExeName>_YYYYMMDD_HHMMSS.txt` と `latest.txt` へ同期フラッシュ書き出し（最新 20 件ローテーション）し、ネイティブ例外・シグナル（`SIGSEGV`/`SIGBUS`/`SIGABRT`/`SIGILL`）時のバックトレース記録にも対応。ライブラリ画面・ゲーム HUD から `LogViewerView` を開き、カテゴリ別フィルタ（ALL / WARN+ERR / VFS / D3D / INPUT）・手動「1フレーム詳細ダンプ」・全文コピー・`ShareLink` による `.txt` 共有が可能。
 - **再入安全なトランポリン & コールバック制御**: ゲストの `WndProc` や `IDirectInput8::EnumDevices` コールバックを `uc_context_save` / `uc_context_restore` でレジスタ退避した上でネスト実行可能。
 - **Shift-JIS（CP932）組み込み変換 & ケースインセンシティブ VFS**: プラットフォーム非依存の CP932 ↔ UTF-16/UTF-8 変換テーブル（`core/src/cp932_table.inl`）と大文字小文字を区別しない仮想ファイルシステムを内蔵し、日本語ファイル名やパス区切りを正確に解決。
 - **iOS ゲームライブラリ管理 UI**: フォルダ／単体 `.exe` の分離インポート、バックグラウンドコピー＆進捗表示、`Documents/Games/`・`Documents/` 直下の自動スキャン、フォルダ内複数 `.exe` の起動選択＆メイン `.exe` 記憶に対応。
@@ -117,6 +117,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `d3d8_render_test_x86.exe`（`CreateImageSurface` → `CopyRects` による BackBuffer/TextureSurface 転送、`TRIANGLESTRIP`/`TRIANGLEFAN` 展開、Diffuse なし FVF、Z クリア非破壊、`SetEnvironmentVariableA` 検証）
 - `fpu_d3d8_fix_test_x86.exe`（x87 `FPCW`/`FPSW`/`FPTAG`・`MXCSR` 例外マスク初期化、`_controlfp`/`_control87`/`_fpreset`、512×256 `D3DFMT_A4R4G4B4` ピッチ＆ピクセル変換、`CopyRects`→`LockRect` 再ロック保持、`XYZRHW`・フォグ・`TEXTUREFACTOR`・`SetTextureStageState`、`RaiseException` スロットリング検証）
 - `d3d8_3d_input_test_x86.exe`（D3D8 非 RHW 3D 描画・`SetTransform`・`SetViewport`・矩形指定 `Clear`・Z/カリング・フォグ・TSS・非 `TEX1` FVF 検証、および `dinput8`/`winmm`/`xinput`/`user32` 未接続＆ニュートラル軸値・`DIPROP_RANGE`・`[INPUT][TRACE]` 状態変化限定ログ検証）
+- `d3d8_frame_dump_test_x86.exe`（D3D8 1フレーム完全詳細ダンプ `[D3D][DUMP]` の 3 トリガー `AUTO_FIRST_3D_XYZ` / `AUTO_ACTIVE_TEXTURES_GE_20` / `MANUAL`・`Clear`/`CopyRects`/`UpdateTexture`/`SetRenderTarget`/`SetViewport`/`SetTransform`/4種 Draw・先頭 4 頂点 `clip`/`ndc`・RenderState/TSS0・Metal 統計・`[D3D][STUB]` 重複抑止集約検証）
 
 ### 2. コア & テストランナーのビルド・実行
 
@@ -150,7 +151,7 @@ AetherWin/
 ├── tests/
 │   ├── CMakeLists.txt
 │   ├── build_fixtures.ps1          # 32bit/64bit 実 .exe フィクスチャビルドスクリプト
-│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c, d3d8_device_test.c, diag_log_test.c, d3d8_render_test.c, fpu_d3d8_fix_test.c, d3d8_3d_input_test.c
+│   ├── fixtures/                   # hello_cli.c, gdi_window.c, mini_danmaku_d3d9.c, msvc_crt_init.c, d3d8_device_test.c, diag_log_test.c, d3d8_render_test.c, fpu_d3d8_fix_test.c, d3d8_3d_input_test.c, d3d8_frame_dump_test.c
 │   └── test_runner.cpp             # M1〜M3 + CRT 初期化 + D3D8 ABI/描画 + 診断ログ Headless 自動検証スイート
 ├── ios/
 │   ├── project.yml                 # XcodeGen 定義（iOS 17.0+ ARM64）

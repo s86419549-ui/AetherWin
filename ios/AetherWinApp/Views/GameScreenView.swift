@@ -310,6 +310,7 @@ struct GameScreenView: View {
     @State private var logLines: [String] = []
     @State private var errorMessage: String?
     @State private var hasPhysicalController: Bool = false
+    @State private var dumpPendingFeedback: Bool = false
 
     private let fpsTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -393,7 +394,10 @@ struct GameScreenView: View {
             }
         }
         .sheet(isPresented: $showLogViewerSheet) {
-            LogViewerView(initialURL: activeLogURL ?? SessionLogger.shared.latestLogURL)
+            LogViewerView(
+                initialURL: activeLogURL ?? SessionLogger.shared.latestLogURL,
+                onRequestFrameDump: { triggerManualFrameDump() }
+            )
         }
         .alert("起動エラー", isPresented: Binding(
             get: { errorMessage != nil },
@@ -448,6 +452,14 @@ struct GameScreenView: View {
                     .background(.ultraThinMaterial, in: Capsule())
             }
 
+            Button { triggerManualFrameDump() } label: {
+                Image(systemName: dumpPendingFeedback ? "checkmark.circle.fill" : "camera.viewfinder")
+                    .foregroundStyle(dumpPendingFeedback ? .green : .white)
+                    .padding(6)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+            .accessibilityLabel("1フレーム詳細ダンプ")
+
             Button { showLogs.toggle() } label: {
                 Image(systemName: "terminal")
                     .padding(6)
@@ -500,6 +512,16 @@ struct GameScreenView: View {
                     .font(.caption2.bold())
                     .foregroundStyle(.white.opacity(0.8))
                 Spacer()
+                Button {
+                    triggerManualFrameDump()
+                } label: {
+                    Label(dumpPendingFeedback ? "ダンプ予約済" : "1フレーム詳細ダンプ",
+                          systemImage: dumpPendingFeedback ? "checkmark.circle.fill" : "camera.viewfinder")
+                        .font(.caption2.bold())
+                }
+                .buttonStyle(.bordered)
+                .tint(dumpPendingFeedback ? .green : .orange)
+
                 Button {
                     showLogViewerSheet = true
                 } label: {
@@ -568,6 +590,15 @@ struct GameScreenView: View {
             useMouseLeft: (profile.touchMode == .virtualTrackpad && dik == 0x2C)
         )
         .frame(width: 64, height: 64)
+    }
+
+    private func triggerManualFrameDump() {
+        runner.requestD3DFrameDump()
+        dumpPendingFeedback = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            dumpPendingFeedback = false
+        }
     }
 
     private func startEmulation() {

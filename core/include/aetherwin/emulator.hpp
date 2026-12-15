@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -51,6 +52,12 @@ public:
     void Log(LogLevel level, const std::string& msg) const;
     void LogOnceOrCount(LogLevel level, const std::string& category_key, const std::string& message);
     void EmitDiagnosticSummary();
+    void RequestD3DFrameDump();
+    bool ConsumeD3DFrameDumpRequest();
+    bool HasPendingD3DFrameDumpRequest() const noexcept {
+        return d3d_frame_dump_requested_.load(std::memory_order_acquire);
+    }
+    std::string BuildDiagCategorySummary(const std::string& key_prefix) const;
 
     bool HasExited() const noexcept { return exited_; }
     bool HasFaulted() const noexcept { return faulted_; }
@@ -139,6 +146,7 @@ private:
     std::unordered_map<std::string, DiagCounter> diag_counts_;
     bool diag_summary_emitted_ = false;
     bool exit_dump_emitted_ = false;
+    std::atomic<bool> d3d_frame_dump_requested_{false};
 };
 
 }  // namespace aetherwin

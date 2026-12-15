@@ -78,6 +78,7 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     diag_counts_.clear();
     diag_summary_emitted_ = false;
     exit_dump_emitted_ = false;
+    d3d_frame_dump_requested_.store(false, std::memory_order_release);
     dispatcher_.Reset();
     std::fill(tls_allocated_.begin(), tls_allocated_.end(), false);
     std::fill(tls_values_.begin(), tls_values_.end(), 0);
@@ -386,6 +387,35 @@ void Emulator::EmitDiagnosticSummary() {
             << " (suppressed=" << (kv.second.count - 1) << ")";
         Log(kv.second.level, oss.str());
     }
+}
+
+void Emulator::RequestD3DFrameDump() {
+    d3d_frame_dump_requested_.store(true, std::memory_order_release);
+    Log(LogLevel::Info, "[D3D][DUMP] Manual 1-frame capture requested (will capture next frame)");
+}
+
+bool Emulator::ConsumeD3DFrameDumpRequest() {
+    return d3d_frame_dump_requested_.exchange(false, std::memory_order_acq_rel);
+}
+
+std::string Emulator::BuildDiagCategorySummary(const std::string& key_prefix) const {
+    std::vector<std::pair<std::string, uint64_t>> items;
+    for (const auto& kv : diag_counts_) {
+        if (kv.first.rfind(key_prefix, 0) == 0) {
+            items.emplace_back(kv.first.substr(key_prefix.size()), kv.second.count);
+        }
+    }
+    if (items.empty()) {
+        return "none";
+    }
+    std::sort(items.begin(), items.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::ostringstream oss;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << items[i].first << "=" << items[i].second;
+    }
+    return oss.str();
 }
 
 void Emulator::NotifyFrameBoundary() {

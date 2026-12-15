@@ -15,15 +15,18 @@ struct LogViewerView: View {
     @Environment(\.dismiss) private var dismiss
 
     let initialURL: URL?
+    let onRequestFrameDump: (() -> Void)?
 
     @State private var logFiles: [LogFileItem] = []
     @State private var selectedURL: URL?
     @State private var rawText: String = ""
     @State private var filter: LogFilterCategory = .all
     @State private var copiedToast: Bool = false
+    @State private var dumpRequestedToast: Bool = false
 
-    init(initialURL: URL? = nil) {
+    init(initialURL: URL? = nil, onRequestFrameDump: (() -> Void)? = nil) {
         self.initialURL = initialURL
+        self.onRequestFrameDump = onRequestFrameDump
     }
 
     private var filteredLines: [String] {
@@ -39,6 +42,7 @@ struct LogViewerView: View {
                 line.contains("[CRASH]") ||
                 line.contains("[VFS][MISS]") ||
                 line.contains("[HLE][MISS]") ||
+                line.contains("[D3D][STUB]") ||
                 line.contains("[DIAG]")
             }
         case .vfs:
@@ -170,7 +174,26 @@ struct LogViewerView: View {
     }
 
     private var actionFooterBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            if let onRequestFrameDump {
+                Button {
+                    onRequestFrameDump()
+                    dumpRequestedToast = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(0.35))
+                        reload()
+                        try? await Task.sleep(for: .seconds(1.15))
+                        dumpRequestedToast = false
+                    }
+                } label: {
+                    Label(dumpRequestedToast ? "記録完了" : "1フレーム詳細ダンプ",
+                          systemImage: dumpRequestedToast ? "checkmark.circle.fill" : "camera.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(dumpRequestedToast ? .green : .orange)
+            }
+
             Button {
                 let textToCopy = (filter == .all) ? rawText : filteredLines.joined(separator: "\n")
                 UIPasteboard.general.string = textToCopy
@@ -202,7 +225,8 @@ struct LogViewerView: View {
         if line.contains("[ERR]") || line.contains("[CPU FAULT]") || line.contains("[CRASH]") {
             return .red
         }
-        if line.contains("[WARN]") || line.contains("[VFS][MISS]") || line.contains("[HLE][MISS]") {
+        if line.contains("[WARN]") || line.contains("[VFS][MISS]") ||
+           line.contains("[HLE][MISS]") || line.contains("[D3D][STUB]") {
             return .orange
         }
         if line.contains("[BOOT]") || line.contains("[D3D") || line.contains("[INPUT]") || line.contains("[EXIT]") {

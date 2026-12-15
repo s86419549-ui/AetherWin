@@ -23,6 +23,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sendVirtualGamepadButton:(uint32_t)xinputMask pressed:(BOOL)pressed;
 - (void)sendVirtualGamepadLeftStickX:(float)x y:(float)y;
 - (void)releaseAllInputs;
+- (void)requestD3DFrameDump;
 
 + (BOOL)isJITEnabled;
 + (BOOL)isJITPoolPrepared;

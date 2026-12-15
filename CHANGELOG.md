@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.4] - 2026-12-15
+
+### Added
+- **D3D8 → Metal 1フレーム完全詳細ダンプ（`[D3D][DUMP]`）機能**:
+  - **自動＋手動トリガー**:
+    1. 初回の非 RHW 3D 描画（`D3DFVF_XYZ` かつ `D3DFVF_XYZRHW` なし）が呼ばれたフレームを自動で 1 フレーム丸ごとダンプ（`reason=AUTO_FIRST_3D_XYZ`、同一フレーム先頭からの先行コマンドも含めて出力）。
+    2. `ActiveTextures` が 20 以上に到達した後の最初のフルフレームを自動で 1 フレーム丸ごとダンプ（`reason=AUTO_ACTIVE_TEXTURES_GE_20`）。
+    3. 手動トリガー（`Emulator::RequestD3DFrameDump()` / `AetherWinRunner.requestD3DFrameDump()`）による次フレーム 1 フレーム丸ごとダンプ（`reason=MANUAL`）。通常フレームでは文字列整形・ログ出力の負荷をゼロに抑制。
+  - **記録内容（フレーム開始〜`Present`）**:
+    - `Clear`（`count`, `flags`, `color (0xAARRGGBB)`, `z`, `rects`, `effRects`, Metal 発行有無 `metalIssued`）、`CopyRects` / `UpdateTexture` / `SetRenderTarget`（元・先サイズ、フォーマット、矩形）、`SetViewport`、`SetTransform` / `MultiplyTransform`（`WORLD`/`VIEW`/`PROJECTION`/`TEXTURE0` 等と 4×4 行列 16 要素）。
+    - 全 Draw コール（`DrawPrimitive`, `DrawPrimitiveUP`, `DrawIndexedPrimitive`, `DrawIndexedPrimitiveUP`）の `pt`・`primCount`・`fvf`（16進＋`RHW`/`3D_XYZ`）・`stride`・`vb/ib` 状態、バインド中 `tex0`（ID・サイズ・D3Dフォーマット・Metalフォーマット `RGBA8Unorm`・`LockRect`/`UnlockRect`/`CopyRects` 書き込み回数・`NULL`/抑制判定）、主要 RenderState（`ZENABLE`, `ZWRITEENABLE`, `ZFUNC`, `CULLMODE`, `ALPHABLENDENABLE`, `SRCBLEND`, `DESTBLEND`, `BLENDOP`, `ALPHATESTENABLE`, `ALPHAREF`, `ALPHAFUNC`, `LIGHTING`, `FOGENABLE`, `FOGCOLOR`, `FOGSTART`, `FOGEND`, `FOGTABLEMODE`, `FOGVERTEXMODE`, `FOGDENSITY`, `TEXTUREFACTOR`）、Stage 0 TextureStageState（`COLOROP`, `COLORARG1`, `COLORARG2`, `ALPHAOP`, `ALPHAARG1`, `ALPHAARG2`, `ADDRESSU`, `ADDRESSV`）、先頭 4 頂点の実データ（`pos`, `diffuse`, `uv`）および非 RHW 3D 頂点の `W*V*P` 変換後 `clip` / `ndc` 座標。
+    - フレーム末尾サマリ（総 Draw 数・RHW Draw 数・非 RHW 3D Draw 数・内部バックバッファ Draw 数・`Clear` 回数・`MetalRenderBackend::GetLastFrameStats()` による Metal クリア/描画/レンダーパス/エンコーダ数・深度有無・ドロワブル解像度）。
+- **未実装・スキップ D3D8 COM メソッド可視化（`[D3D][STUB]`）**:
+  - `IDirect3DDevice8`（全 98 スロット）、`IDirect3DTexture8`、`IDirect3DSurface8`、`IDirect3DVertexBuffer8`/`IndexBuffer8` に正式な DX8.1 メソッド名を付与し、未実装スタブ・スキップ・未対応機能（`SetMaterial`, `SetLight`, `LightEnable`, `SetRenderTarget`, `SetTransform(TEXTURE0)` 等）呼び出し時に重複抑止＋件数集約付きの `[D3D][STUB]` を出力。
+- **iOS 手動ダンプ UI（`GameScreenView` / `LogViewerView` / `AetherWinBridge`）**:
+  - ゲーム上部ツールバー、ライブ診断ログドロワー、および `LogViewerView` に「**1フレーム詳細ダンプ**」ボタンを追加し、`.txt` セッションログへ即座に同期書き出し。
+- **テスト追加**:
+  - `tests/fixtures/d3d8_frame_dump_test.c` および `aetherwin_d3d8_frame_dump` スイートを追加（`AUTO_FIRST_3D_XYZ`・`AUTO_ACTIVE_TEXTURES_GE_20`・`MANUAL` の 3 トリガー、4 種 Draw コール、`clip`/`ndc`、`[D3D][STUB]` 集約を検証、`ctest` **10/10 PASS**）。
+
 ## [v0.4.3] - 2026-12-15
 
 ### Fixed

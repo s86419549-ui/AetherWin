@@ -52,6 +52,7 @@ uint64_t CreateSurface9Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
         uint64_t locked = ctx.Arg(1);
         if (!s || !s->parent_tex || !locked) return 0x80070057ULL;
         auto tex = s->parent_tex;
+        ++tex->lock_rect_count;
         if (!tex->guest_lock_buf) {
             tex->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(tex->pitch) * tex->height, true);
             if (!tex->rgba_cache.empty()) {
@@ -67,6 +68,7 @@ uint64_t CreateSurface9Com(Emulator& emu, std::shared_ptr<D3DSurfaceImpl> surf) 
         auto s = GetComStore(ctx.GetEmulator())->GetImpl<D3DSurfaceImpl>(ctx.Arg(0));
         if (s && s->parent_tex && s->parent_tex->guest_lock_buf && s->parent_tex->backend_handle) {
             auto tex = s->parent_tex;
+            ++tex->unlock_rect_count;
             size_t raw_sz = static_cast<size_t>(tex->pitch) * tex->height;
             std::vector<uint8_t> raw(raw_sz);
             ctx.Memory().ReadBytes(tex->guest_lock_buf, raw.data(), raw_sz);
@@ -128,6 +130,7 @@ uint64_t CreateTexture9Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         uint64_t pLocked = ctx.Arg(2);
         uint64_t pRect = ctx.Arg(3);
         if (!t || !pLocked) return 0x80070057ULL;
+        ++t->lock_rect_count;
         if (!t->guest_lock_buf) {
             t->guest_lock_buf = ctx.Memory().AllocateHeap(static_cast<uint64_t>(t->pitch) * t->height, true);
             if (!t->rgba_cache.empty()) {
@@ -152,6 +155,7 @@ uint64_t CreateTexture9Com(Emulator& emu, std::shared_ptr<D3DTextureImpl> tex) {
         auto t = GetComStore(ctx.GetEmulator())->GetImpl<D3DTextureImpl>(ctx.Arg(0));
         if (!t) return 0;
         t->locked = false;
+        ++t->unlock_rect_count;
         if (t->guest_lock_buf && t->backend_handle) {
             size_t raw_sz = static_cast<size_t>(t->pitch) * t->height;
             std::vector<uint8_t> raw(raw_sz);
@@ -210,6 +214,9 @@ uint64_t CreateDevice9Com(Emulator& emu, uint64_t parent_d3d9, uint32_t adapter,
     auto state = std::make_shared<D3DDeviceState>(emu, width, height);
     state->SetParentD3D(parent_d3d9);
     state->SetCreationParameters(adapter, dev_type, focus_hwnd, behavior);
+    auto dev_ref = std::make_shared<ActiveD3DDeviceRef>();
+    dev_ref->dev = state;
+    emu.SetStateObject("active_d3d_device", dev_ref);
 
     static constexpr uint32_t kArgCounts[119] = {
         3,1,1,1,1,1,2,2,3,2,4,4,2,3,3,1,2,5,5,3,

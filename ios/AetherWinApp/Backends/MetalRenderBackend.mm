@@ -253,6 +253,12 @@ void MetalRenderBackend::EndFrameAndPresent() {
     std::lock_guard<std::mutex> lock(mu_);
     ready_ops_ = std::move(staging_ops_);
     staging_ops_.clear();
+    uint32_t clear_ops = 0;
+    uint32_t draw_ops = 0;
+    for (const auto& op : ready_ops_) {
+        if (op.is_clear) ++clear_ops;
+        else ++draw_ops;
+    }
     ready_clear_flags_ = pending_clear_flags_;
     ready_clear_argb_ = pending_clear_argb_;
     ready_clear_z_ = pending_clear_z_;
@@ -260,6 +266,18 @@ void MetalRenderBackend::EndFrameAndPresent() {
     pending_clear_argb_ = 0xFF000000U;
     pending_clear_z_ = 1.0f;
     has_gdi_fb_ = false;
+    last_frame_stats_.render_pass_count = last_render_pass_count_;
+    last_frame_stats_.encoder_count = last_encoder_count_;
+    last_frame_stats_.clear_op_count = clear_ops;
+    last_frame_stats_.draw_op_count = draw_ops;
+    last_frame_stats_.drawable_width = last_drawable_width_;
+    last_frame_stats_.drawable_height = last_drawable_height_;
+    last_frame_stats_.depth_attached = last_depth_attached_;
+}
+
+RenderFrameStats MetalRenderBackend::GetLastFrameStats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return last_frame_stats_;
 }
 
 id<MTLSamplerState> MetalRenderBackend::GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v) {
@@ -406,6 +424,14 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
     const NSUInteger draw_w_px = std::max<NSUInteger>(1, drawable.texture.width);
     const NSUInteger draw_h_px = std::max<NSUInteger>(1, drawable.texture.height);
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        last_render_pass_count_ = 1;
+        last_encoder_count_ = (enc != nil) ? 1 : 0;
+        last_drawable_width_ = static_cast<uint32_t>(draw_w_px);
+        last_drawable_height_ = static_cast<uint32_t>(draw_h_px);
+        last_depth_attached_ = (depth_fmt != MTLPixelFormatInvalid);
+    }
     const double drawableW = static_cast<double>(draw_w_px);
     const double drawableH = static_cast<double>(draw_h_px);
     const MTLScissorRect full_scissor = {0, 0, draw_w_px, draw_h_px};

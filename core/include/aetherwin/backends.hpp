@@ -95,6 +95,16 @@ struct D3DDrawCommand {
     };
 };
 
+struct RenderFrameStats {
+    uint32_t render_pass_count = 1;
+    uint32_t encoder_count = 1;
+    uint32_t clear_op_count = 0;
+    uint32_t draw_op_count = 0;
+    uint32_t drawable_width = 0;
+    uint32_t drawable_height = 0;
+    bool depth_attached = false;
+};
+
 class IRenderBackend {
 public:
     virtual ~IRenderBackend() = default;
@@ -110,6 +120,7 @@ public:
     virtual void SubmitClear(const D3DClearCommand& cmd) = 0;
     virtual void SubmitDrawCommand(const D3DDrawCommand& cmd) = 0;
     virtual void EndFrameAndPresent() = 0;
+    virtual RenderFrameStats GetLastFrameStats() const { return {}; }
 };
 
 using AudioMixerCallback = std::function<void(int16_t* out_interleaved, size_t frame_count)>;

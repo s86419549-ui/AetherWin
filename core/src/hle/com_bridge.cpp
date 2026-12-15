@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include "aetherwin/emulator.hpp"
+#include "aetherwin/hle/d3d_common.hpp"
 
 namespace aetherwin::hle {
 
@@ -36,12 +37,28 @@ uint64_t ComObjectStore::CreateObject(Emulator& emu, const std::string& iface_na
             std::string mname = m.name.empty() ? ("Slot_" + std::to_string(i)) : m.name;
             HleHandler fn = m.handler;
             if (!fn) {
-                fn = [iface_name, mname](HleContext& ctx) -> uint64_t {
+                const bool is_d3d = (iface_name.rfind("IDirect3D", 0) == 0);
+                fn = [iface_name, mname, i, is_d3d](HleContext& ctx) -> uint64_t {
                     std::ostringstream oss;
-                    oss << "[COM][WARN] Unimplemented " << iface_name << "::" << mname
-                        << " at IP=0x" << std::hex << ctx.CallerReturnAddress();
-                    ctx.GetEmulator().LogOnceOrCount(
-                        LogLevel::Warn, "COM:" + iface_name + "::" + mname, oss.str());
+                    if (is_d3d) {
+                        oss << "[D3D][STUB] Unimplemented " << iface_name << "::" << mname
+                            << " (slot=" << i << ") at IP=0x" << std::hex << ctx.CallerReturnAddress();
+                        ctx.GetEmulator().LogOnceOrCount(
+                            LogLevel::Warn, "D3D_STUB:" + iface_name + "::" + mname, oss.str());
+                        if (auto ref = ctx.GetEmulator().GetStateObject<ActiveD3DDeviceRef>("active_d3d_device")) {
+                            if (auto dev = ref->dev.lock()) {
+                                if (dev->IsDumpRecordingOrBuffering()) {
+                                    dev->RecordDumpStubEvent(iface_name + "::" + mname,
+                                                             "unimplemented slot=" + std::to_string(i));
+                                }
+                            }
+                        }
+                    } else {
+                        oss << "[COM][WARN] Unimplemented " << iface_name << "::" << mname
+                            << " at IP=0x" << std::hex << ctx.CallerReturnAddress();
+                        ctx.GetEmulator().LogOnceOrCount(
+                            LogLevel::Warn, "COM:" + iface_name + "::" + mname, oss.str());
+                    }
                     return 0;  // S_OK
                 };
             }

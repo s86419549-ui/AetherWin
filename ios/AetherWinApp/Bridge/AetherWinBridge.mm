@@ -214,12 +214,17 @@ void AetherWinExceptionHandler(NSException *exception) {
             const char *tag = (lvl == aetherwin::LogLevel::Error) ? "[ERR]" :
                               (lvl == aetherwin::LogLevel::Warn) ? "[WARN]" : "[INFO]";
             std::string formatted = std::string(tag) + " " + msg;
+            bool is_d3d_dump = (msg.rfind("[D3D][DUMP]", 0) == 0);
             bool sync_now = (lvl != aetherwin::LogLevel::Info) ||
                             msg.rfind("[BOOT]", 0) == 0 ||
                             msg.rfind("[EXIT]", 0) == 0 ||
                             msg.rfind("[D3D]", 0) == 0 ||
                             msg.rfind("[D3D8]", 0) == 0 ||
                             msg.rfind("[D3D9]", 0) == 0;
+            if (is_d3d_dump) {
+                sync_now = (msg.find("=== FRAME CAPTURE") != std::string::npos) ||
+                           (msg.find("Manual 1-frame capture") != std::string::npos);
+            }
             AppendFormattedLog(formatted, sync_now);
             AetherWinRunner *strongSelf = weakSelf;
             if (!strongSelf || !strongSelf.onLogMessage) return;
@@ -376,6 +381,10 @@ void AetherWinExceptionHandler(NSException *exception) {
 
 - (void)releaseAllInputs {
     if (_inputBackend) _inputBackend->ReleaseAll();
+}
+
+- (void)requestD3DFrameDump {
+    if (_emu) _emu->RequestD3DFrameDump();
 }
 
 + (BOOL)isJITEnabled {

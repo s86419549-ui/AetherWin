@@ -57,14 +57,23 @@ void HeadlessRenderBackend::BeginFrame(uint32_t clear_flags, uint32_t clear_argb
 
 void HeadlessRenderBackend::SubmitClear(const D3DClearCommand& cmd) {
     clear_commands_.push_back(cmd);
+    ++frame_clear_ops_;
 }
 
 void HeadlessRenderBackend::SubmitDrawCommand(const D3DDrawCommand& cmd) {
     draw_commands_.push_back(cmd);
+    ++frame_draw_ops_;
 }
 
 void HeadlessRenderBackend::EndFrameAndPresent() {
     ++present_count_;
+    last_frame_stats_ = RenderFrameStats{1, 1, frame_clear_ops_, frame_draw_ops_, width_, height_, true};
+    frame_clear_ops_ = 0;
+    frame_draw_ops_ = 0;
+}
+
+RenderFrameStats HeadlessRenderBackend::GetLastFrameStats() const {
+    return last_frame_stats_;
 }
 
 bool HeadlessRenderBackend::GetFramebufferPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const {
@@ -98,6 +107,9 @@ void HeadlessRenderBackend::ResetStats() {
     last_begin_clear_flags_ = 0;
     last_begin_clear_argb_ = 0xFF000000U;
     last_begin_clear_z_ = 1.0f;
+    frame_clear_ops_ = 0;
+    frame_draw_ops_ = 0;
+    last_frame_stats_ = RenderFrameStats{};
     fb_history_.clear();
     clear_commands_.clear();
     draw_commands_.clear();

@@ -59,6 +59,7 @@ constexpr uint32_t kD3dRsFogStart = 36;
 constexpr uint32_t kD3dRsFogEnd = 37;
 constexpr uint32_t kD3dRsFogDensity = 38;
 constexpr uint32_t kD3dRsTextureFactor = 60;
+constexpr uint32_t kD3dRsLighting = 137;
 constexpr uint32_t kD3dRsFogVertexMode = 140;
 constexpr uint32_t kD3dRsBlendOp = 171;
 
@@ -89,6 +90,9 @@ struct D3DTextureImpl {
     uint64_t com_handle = 0;
     TextureHandle backend_handle = 0;
     bool locked = false;
+    uint32_t lock_rect_count = 0;
+    uint32_t unlock_rect_count = 0;
+    uint32_t copy_write_count = 0;
     std::vector<uint8_t> rgba_cache;
 };
 
@@ -100,6 +104,10 @@ struct D3DBufferImpl {
 };
 
 class D3DDeviceState;
+
+struct ActiveD3DDeviceRef {
+    std::weak_ptr<D3DDeviceState> dev;
+};
 
 struct D3DSurfaceImpl {
     uint32_t width = 640;
@@ -175,6 +183,13 @@ public:
                               int32_t dx, int32_t dy);
     void TraceFirstTexturedFrame(const std::string& detail);
     void TraceFirstUntexturedFrame(const std::string& detail);
+    bool IsDumpRecordingOrBuffering() const noexcept;
+    bool IsDumpActive() const noexcept { return dump_active_this_frame_; }
+    void RecordDumpEvent(const std::string& detail);
+    void RecordDumpStubEvent(const std::string& iface_method, const std::string& detail);
+    void LogD3DStub(const std::string& iface_method, const std::string& detail = {});
+    static const char* FormatName(uint32_t d3dfmt);
+    static const char* PrimitiveTypeName(uint32_t pt);
 
     void Clear(uint32_t flags, uint32_t argb, float z, const std::vector<D3DRect>& rects = {});
     void BeginScene();
@@ -208,6 +223,15 @@ private:
     void PopulateCommonDrawState(D3DDrawCommand& cmd) const;
     void EmitBackbufferQuadIfNeeded();
     void Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const char* api_name, uint32_t fvf, uint32_t prim_count);
+    void ActivateFrameDump(const std::string& reason);
+    void EmitFrameDumpLine(const std::string& line);
+    void CheckPendingDumpTriggersAtFrameStart();
+    void DumpDrawCall(const char* api_name, uint32_t prim_type, uint32_t prim_count,
+                      uint32_t raw_fvf, uint32_t eff_fvf, uint32_t stride,
+                      const std::string& vb_desc, const std::string& ib_desc,
+                      const std::vector<MetalVertex>& parsed_verts,
+                      const std::vector<uint16_t>& raw_indices,
+                      const D3DDrawCommand& cmd);
     void ParseVertices(uint32_t fvf, uint64_t addr, uint32_t count, uint32_t stride,
                        std::vector<MetalVertex>& out_verts, bool& out_is_rhw, bool& out_has_texcoord) const;
     void ExpandTrianglesIfNeeded(uint32_t prim_type, const std::vector<MetalVertex>& verts,
@@ -251,6 +275,18 @@ private:
     bool trace_3d_matrices_logged_this_frame_ = false;
     uint32_t trace_3d_lines_ = 0;
 
+    bool auto_dump_3d_done_ = false;
+    bool auto_dump_tex20_done_ = false;
+    bool auto_dump_tex20_armed_ = false;
+    bool dump_active_this_frame_ = false;
+    std::string dump_trigger_reason_;
+    uint32_t dump_seq_ = 0;
+    std::vector<std::string> speculative_frame_lines_;
+    uint32_t frame_clear_count_ = 0;
+    uint32_t frame_rhw_draw_calls_ = 0;
+    uint32_t frame_3d_draw_calls_ = 0;
+    uint32_t frame_internal_bb_draws_ = 0;
+
     std::unordered_map<uint32_t, uint32_t> render_states_;
     std::array<std::unordered_map<uint32_t, uint32_t>, 8> tss_states_{};
     std::array<uint32_t, 8> sampler_addr_u_{};
@@ -263,6 +299,7 @@ private:
     std::array<float, 16> world_mat_{};
     std::array<float, 16> view_mat_{};
     std::array<float, 16> proj_mat_{};
+    std::array<float, 16> tex0_mat_{};
 };
 
 }  // namespace hle

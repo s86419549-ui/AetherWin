@@ -834,6 +834,163 @@ void RunSuiteD3d83dInput() {
     Check(input_trace_joy == 2, "d3d8_3d_input [INPUT][TRACE] joystick logged only on state change (got " + std::to_string(input_trace_joy) + ")");
 }
 
+void RunSuiteD3d8FrameDump() {
+    std::cout << "=== Running D3D8 Frame Dump & Stub Suite ===\n";
+    fs::path bin_dir(AETHERWIN_FIXTURES_BIN_DIR);
+    fs::path sandbox = bin_dir / "sandbox_d3d8_frame_dump";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    const fs::path exe = sandbox / "d3d8_frame_dump_test_x86.exe";
+    fs::copy_file(bin_dir / "d3d8_frame_dump_test_x86.exe", exe,
+                  fs::copy_options::overwrite_existing);
+
+    aetherwin::Emulator emu;
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+    input.SetGamepadCount(0);
+
+    std::vector<std::string> logs;
+    std::string stdout_buf;
+    emu.SetBackends(&render, &audio, &input);
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& m) {
+        logs.push_back(m);
+        if (lvl == aetherwin::LogLevel::Error || m.find("FAULT") != std::string::npos) {
+            std::cerr << "  [d3d8_frame_dump] " << m << "\n";
+        }
+    });
+    emu.SetConsoleOutputCallback([&](const std::string& t) { stdout_buf += t; });
+
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string err;
+    Check(emu.LoadExecutable(exe, err), "Load d3d8_frame_dump_test_x86.exe: " + err);
+
+    bool manual_requested = false;
+    for (int step = 0; step < 64 && !emu.HasExited() && !emu.HasFaulted(); ++step) {
+        emu.RunFrame(200000);
+        if (!manual_requested && render.PresentCount() == 5) {
+            manual_requested = true;
+            emu.RequestD3DFrameDump();
+        }
+    }
+
+    Check(emu.HasExited() && !emu.HasFaulted() && emu.ExitCode() == 0,
+          "d3d8_frame_dump exited cleanly (exited=" + std::to_string(emu.HasExited() ? 1 : 0) +
+              ", faulted=" + std::to_string(emu.HasFaulted() ? 1 : 0) +
+              ", code=" + std::to_string(emu.ExitCode()) + ")");
+    Check(stdout_buf.find("D3D8_FRAME_DUMP_OK") != std::string::npos, "d3d8_frame_dump printed OK");
+    Check(render.PresentCount() == 7, "d3d8_frame_dump presented 7 frames (got " + std::to_string(render.PresentCount()) + ")");
+
+    struct CaptureBlock {
+        std::string start_line;
+        std::string end_line;
+        std::vector<std::string> lines;
+    };
+    std::vector<CaptureBlock> blocks;
+    CaptureBlock current;
+    bool in_block = false;
+    size_t stub_set_material_live = 0;
+    size_t stub_set_light_live = 0;
+    size_t stub_light_enable_live = 0;
+    size_t stub_set_rt_live = 0;
+    size_t stub_tex0_mat_live = 0;
+    bool has_diag_set_material_count2 = false;
+
+    for (const auto& l : logs) {
+        if (l.find("[D3D][DUMP] === FRAME CAPTURE START") != std::string::npos) {
+            in_block = true;
+            current = CaptureBlock{};
+            current.start_line = l;
+            continue;
+        }
+        if (l.find("[D3D][DUMP] === FRAME CAPTURE END") != std::string::npos) {
+            current.end_line = l;
+            blocks.push_back(current);
+            in_block = false;
+            continue;
+        }
+        if (in_block && l.find("[D3D][DUMP]") != std::string::npos) {
+            current.lines.push_back(l);
+        }
+        if (l.find("[D3D][STUB] Unimplemented IDirect3DDevice8::SetMaterial") != std::string::npos) ++stub_set_material_live;
+        if (l.find("[D3D][STUB] Unimplemented IDirect3DDevice8::SetLight") != std::string::npos) ++stub_set_light_live;
+        if (l.find("[D3D][STUB] Unimplemented IDirect3DDevice8::LightEnable") != std::string::npos) ++stub_light_enable_live;
+        if (l.find("[D3D][STUB] IDirect3DDevice8::SetRenderTarget") != std::string::npos) ++stub_set_rt_live;
+        if (l.find("[D3D][STUB] D3DDevice::SetTransform(TEXTURE0)") != std::string::npos) ++stub_tex0_mat_live;
+        if (l.find("[DIAG][SUMMARY] D3D_STUB:IDirect3DDevice8::SetMaterial total=2") != std::string::npos) {
+            has_diag_set_material_count2 = true;
+        }
+    }
+
+    Check(blocks.size() == 3, "d3d8_frame_dump captured exactly 3 frames (got " + std::to_string(blocks.size()) + ")");
+    if (blocks.size() == 3) {
+        const auto& b0 = blocks[0];
+        auto join_block = [](const CaptureBlock& b) {
+            std::string all = b.start_line + "\n";
+            for (const auto& line : b.lines) all += line + "\n";
+            all += b.end_line;
+            return all;
+        };
+        const std::string t0 = join_block(b0);
+        Check(b0.start_line.find("reason=AUTO_FIRST_3D_XYZ") != std::string::npos,
+              "Block 0 triggered by AUTO_FIRST_3D_XYZ");
+        Check(b0.start_line.find("Present=1,") != std::string::npos,
+              "Block 0 is Frame 2 (after Present=1)");
+        Check(t0.find("SetViewport(x=32, y=16, w=384, h=448") != std::string::npos, "Block 0 logged SetViewport");
+        Check(t0.find("SetTransform(type=WORLD(256), mat=") != std::string::npos, "Block 0 logged WORLD matrix");
+        Check(t0.find("SetTransform(type=VIEW(2), mat=") != std::string::npos, "Block 0 logged VIEW matrix");
+        Check(t0.find("SetTransform(type=PROJECTION(3), mat=") != std::string::npos, "Block 0 logged PROJECTION matrix");
+        Check(t0.find("SetTransform(type=TEXTURE0(16), mat=") != std::string::npos, "Block 0 logged TEXTURE0 matrix");
+        Check(t0.find("Clear(count=1, flags=0x3(TARGET|ZBUFFER), color=0xFF102030") != std::string::npos &&
+                  t0.find("metalIssued=YES(") != std::string::npos,
+              "Block 0 logged Clear with flags/color/rects/metalIssued");
+        Check(t0.find("CopyRects(src=ImageSurface 32x32 fmt=26(A4R4G4B4) -> dst=TextureSurface 64x64 fmt=21(A8R8G8B8)") != std::string::npos,
+              "Block 0 logged CopyRects");
+        Check(t0.find("UpdateTexture(srcTex=") != std::string::npos, "Block 0 logged UpdateTexture");
+        Check(t0.find("SetRenderTarget") != std::string::npos, "Block 0 logged SetRenderTarget");
+        Check(t0.find("DrawPrimitiveUP(pt=5(TRIANGLESTRIP)") != std::string::npos, "Block 0 logged DrawPrimitiveUP");
+        Check(t0.find("DrawPrimitive(pt=4(TRIANGLELIST)") != std::string::npos, "Block 0 logged DrawPrimitive");
+        Check(t0.find("DrawIndexedPrimitive(pt=4(TRIANGLELIST)") != std::string::npos, "Block 0 logged DrawIndexedPrimitive");
+        Check(t0.find("DrawIndexedPrimitiveUP(pt=4(TRIANGLELIST)") != std::string::npos, "Block 0 logged DrawIndexedPrimitiveUP");
+        Check(t0.find("mtlfmt=RGBA8Unorm, lockWrites=2, unlocks=2, copyWrites=2") != std::string::npos,
+              "Block 0 logged tex0 lockWrites/unlocks/copyWrites/mtlfmt");
+        Check(t0.find("RS: ZENABLE=1 ZWRITE=1 ZFUNC=4(LESSEQUAL) CULL=2(CW)") != std::string::npos &&
+                  t0.find("LIGHTING=0 FOG=1") != std::string::npos &&
+                  t0.find("TFACTOR=0x80AABBCC") != std::string::npos,
+              "Block 0 logged RenderStates");
+        Check(t0.find("TSS0: COLOROP=4(MODULATE) ARG1=2(TEXTURE) ARG2=0(DIFFUSE)") != std::string::npos &&
+                  t0.find("ADDRU=3(CLAMP) ADDRV=3(CLAMP)") != std::string::npos,
+              "Block 0 logged TSS0");
+        Check(t0.find("v2: pos=(1.000,-1.000,0.000) diffuse=0xFF778899") != std::string::npos &&
+                  t0.find("v3: pos=(-1.000,1.000,0.000) diffuse=0xFF112233") != std::string::npos &&
+                  t0.find("clip=(") != std::string::npos && t0.find("ndc=(") != std::string::npos,
+              "Block 0 logged first 4 vertices with clip & NDC coords");
+        Check(b0.end_line.find("totalDraws=4, rhwDraws=1, nonRhw3dDraws=3") != std::string::npos &&
+                  b0.end_line.find("metalRenderPasses=1, metalEncoders=1") != std::string::npos,
+              "Block 0 end summary counts exact (total=4, rhw=1, 3d=3, passes=1, enc=1)");
+
+        Check(blocks[1].start_line.find("reason=AUTO_ACTIVE_TEXTURES_GE_20") != std::string::npos &&
+                  blocks[1].start_line.find("ActiveTextures=20") != std::string::npos,
+              "Block 1 triggered by AUTO_ACTIVE_TEXTURES_GE_20");
+        Check(join_block(blocks[1]).find("tex0: NULL (effTex=0)") != std::string::npos,
+              "Block 1 logged NULL tex0");
+
+        Check(blocks[2].start_line.find("reason=MANUAL") != std::string::npos &&
+                  blocks[2].start_line.find("Present=5,") != std::string::npos,
+              "Block 2 triggered manually on Frame 6 (after Present=5)");
+    }
+
+    Check(stub_set_material_live == 1 && has_diag_set_material_count2,
+          "SetMaterial stub logged once live and aggregated total=2 in DIAG SUMMARY");
+    Check(stub_set_light_live == 1 && stub_light_enable_live == 1 &&
+              stub_set_rt_live == 1 && stub_tex0_mat_live == 1,
+          "All D3D8 unimplemented/skipped stub calls logged via [D3D][STUB]");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -870,6 +1027,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "d3d8_3d_input" || suite == "all") {
         RunSuiteD3d83dInput();
+    }
+    if (suite == "d3d8_frame_dump" || suite == "all") {
+        RunSuiteD3d8FrameDump();
     }
 
     return g_failed ? 1 : 0;
