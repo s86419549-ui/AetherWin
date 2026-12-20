@@ -11,11 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits.h>
+#include <mach/mach.h>
 #include <memory>
 #include <mutex>
 #include <signal.h>
@@ -33,6 +35,8 @@ namespace {
 std::mutex g_log_fd_mutex;
 int g_latest_log_fd = -1;
 int g_session_log_fd = -1;
+constexpr size_t kMaxRecentLogLines = 200;
+std::deque<std::string> g_recent_log_lines;
 bool g_crash_handlers_installed = false;
 struct sigaction g_prev_sigsegv {};
 struct sigaction g_prev_sigbus {};
@@ -73,7 +77,25 @@ void AppendFormattedLog(const std::string& line, bool force_sync) {
                   tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
     std::string full = std::string(prefix) + line;
     std::lock_guard<std::mutex> lock(g_log_fd_mutex);
+    if (g_recent_log_lines.size() >= kMaxRecentLogLines) {
+        g_recent_log_lines.pop_front();
+    }
+    g_recent_log_lines.push_back(full);
     AppendLineToActiveFdsLocked(full.data(), full.size(), force_sync);
+}
+
+void ClearRecentLogs() {
+    std::lock_guard<std::mutex> lock(g_log_fd_mutex);
+    g_recent_log_lines.clear();
+}
+
+uint64_t QueryProcessFootprintBytes() {
+    task_vm_info_data_t vm_info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm_info), &count) == KERN_SUCCESS) {
+        return static_cast<uint64_t>(vm_info.phys_footprint);
+    }
+    return 0;
 }
 
 void SyncActiveFds() {
@@ -199,52 +221,39 @@ void AetherWinExceptionHandler(NSException *exception) {
         _archName = @"Unknown";
 
         __weak AetherWinRunner *weakSelf = self;
-        _inputBackend->SetLogCallback([weakSelf](const std::string& msg) {
+        (void)weakSelf;
+        _inputBackend->SetLogCallback([](const std::string& msg) {
             std::string formatted = std::string("[INFO] ") + msg;
             AppendFormattedLog(formatted, false);
-            AetherWinRunner *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.onLogMessage) return;
-            NSString *line = [NSString stringWithUTF8String:formatted.c_str()];
-            if (!line) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (strongSelf.onLogMessage) strongSelf.onLogMessage(line);
-            });
         });
-        _emu->SetLogCallback([weakSelf](aetherwin::LogLevel lvl, const std::string& msg) {
+        _emu->SetLogCallback([](aetherwin::LogLevel lvl, const std::string& msg) {
             const char *tag = (lvl == aetherwin::LogLevel::Error) ? "[ERR]" :
                               (lvl == aetherwin::LogLevel::Warn) ? "[WARN]" : "[INFO]";
             std::string formatted = std::string(tag) + " " + msg;
             bool is_d3d_dump = (msg.rfind("[D3D][DUMP]", 0) == 0);
             bool sync_now = (lvl != aetherwin::LogLevel::Info) ||
                             msg.rfind("[BOOT]", 0) == 0 ||
-                            msg.rfind("[EXIT]", 0) == 0 ||
-                            msg.rfind("[D3D]", 0) == 0 ||
-                            msg.rfind("[D3D8]", 0) == 0 ||
-                            msg.rfind("[D3D9]", 0) == 0 ||
-                            msg.rfind("[AUDIO]", 0) == 0 ||
-                            msg.rfind("[PERF]", 0) == 0;
+                            msg.rfind("[EXIT]", 0) == 0;
             if (is_d3d_dump) {
                 sync_now = (msg.find("=== FRAME CAPTURE") != std::string::npos) ||
                            (msg.find("Manual 1-frame capture") != std::string::npos);
             }
             AppendFormattedLog(formatted, sync_now);
-            AetherWinRunner *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.onLogMessage) return;
-            NSString *line = [NSString stringWithUTF8String:formatted.c_str()];
-            if (!line) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (strongSelf.onLogMessage) strongSelf.onLogMessage(line);
-            });
         });
-        _emu->SetConsoleOutputCallback([weakSelf](const std::string& text) {
+        _emu->SetConsoleOutputCallback([](const std::string& text) {
             AppendFormattedLog("[STDOUT] " + text, false);
-            AetherWinRunner *strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.onLogMessage) return;
-            NSString *line = [NSString stringWithUTF8String:text.c_str()];
-            if (!line) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (strongSelf.onLogMessage) strongSelf.onLogMessage(line);
-            });
+        });
+        _emu->SetRuntimeStatsCallback([]() -> aetherwin::RuntimeStats {
+            aetherwin::RuntimeStats st{};
+            st.rss_bytes = QueryProcessFootprintBytes();
+#if defined(__APPLE__) && TARGET_OS_IOS
+            uint64_t used = 0, total = 0, flushes = 0;
+            uc_ios_get_jit_stats(&used, &total, &flushes);
+            st.jit_used_bytes = used;
+            st.jit_total_bytes = total;
+            st.jit_flushes = flushes;
+#endif
+            return st;
         });
     }
     return self;
@@ -264,6 +273,7 @@ void AetherWinExceptionHandler(NSException *exception) {
 
 - (BOOL)loadExecutableAtPath:(NSString *)exePath error:(NSError **)error {
     [self stop];
+    ClearRecentLogs();
     aetherwin::EmulatorConfig cfg;
 #if defined(__APPLE__) && TARGET_OS_IOS
     IOSJITAllocator *allocator = [IOSJITAllocator sharedAllocator];
@@ -320,7 +330,9 @@ void AetherWinExceptionHandler(NSException *exception) {
                 frame_counter = 0;
                 continue;
             }
-            _emu->RunFrame();
+            @autoreleasepool {
+                _emu->RunFrame();
+            }
             ++frame_counter;
             next_deadline += kTargetFrame;
             auto now = clock::now();
@@ -392,6 +404,16 @@ void AetherWinExceptionHandler(NSException *exception) {
 
 - (void)requestD3DFrameDump {
     if (_emu) _emu->RequestD3DFrameDump();
+}
+
+- (NSArray<NSString *> *)recentLogLines {
+    std::lock_guard<std::mutex> lock(g_log_fd_mutex);
+    NSMutableArray<NSString *> *arr = [NSMutableArray arrayWithCapacity:g_recent_log_lines.size()];
+    for (const auto& s : g_recent_log_lines) {
+        NSString *ns = [NSString stringWithUTF8String:s.c_str()];
+        if (ns) [arr addObject:ns];
+    }
+    return arr;
 }
 
 + (BOOL)isJITEnabled {

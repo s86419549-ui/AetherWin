@@ -77,6 +77,9 @@ void MemoryManager::Reset() {
     regions_.clear();
     virtual_blocks_.clear();
     heap_blocks_.clear();
+    heap_free_by_addr_.clear();
+    heap_free_by_size_.clear();
+    com_free_slots_.clear();
     uc_read_count_ = 0;
     direct_read_count_ = 0;
     next_virtual_cursor_ = 0;
@@ -394,22 +397,41 @@ uint64_t MemoryManager::AllocateHeap(uint64_t size, bool zero_init) {
     uint64_t alloc_size = std::max<uint64_t>(size, 16);
     uint64_t aligned_size = AlignUp(alloc_size, 16);
 
-    uint64_t addr = AlignUp(heap_bump_cursor_, 16);
-    if (addr + aligned_size > heap_limit_) {
-        return 0;
-    }
-    if (addr + aligned_size > heap_mapped_end_) {
-        uint64_t map_start = AlignUp(heap_mapped_end_, kPageSize);
-        uint64_t map_end = AlignUp(addr + aligned_size, kPageSize);
-        map_end = std::max(map_end, std::min(heap_limit_, map_start + 0x10000ULL));
-        if (!EnsureMappedRange(map_start, map_end - map_start, UC_PROT_READ | UC_PROT_WRITE)) {
+    // Best-fit search in coalesced free-list.
+    uint64_t addr = 0;
+    uint64_t span = aligned_size;
+    auto fit = heap_free_by_size_.lower_bound(aligned_size);
+    if (fit != heap_free_by_size_.end()) {
+        uint64_t free_size = fit->first;
+        addr = fit->second;
+        heap_free_by_size_.erase(fit);
+        heap_free_by_addr_.erase(addr);
+        if (free_size >= aligned_size + 16) {
+            uint64_t rem_addr = addr + aligned_size;
+            uint64_t rem_size = free_size - aligned_size;
+            heap_free_by_addr_[rem_addr] = rem_size;
+            heap_free_by_size_.emplace(rem_size, rem_addr);
+        } else {
+            span = free_size;
+        }
+    } else {
+        addr = AlignUp(heap_bump_cursor_, 16);
+        if (addr + aligned_size > heap_limit_) {
             return 0;
         }
-        heap_mapped_end_ = map_end;
+        if (addr + aligned_size > heap_mapped_end_) {
+            uint64_t map_start = AlignUp(heap_mapped_end_, kPageSize);
+            uint64_t map_end = AlignUp(addr + aligned_size, kPageSize);
+            map_end = std::max(map_end, std::min(heap_limit_, map_start + 0x100000ULL));
+            if (!EnsureMappedRange(map_start, map_end - map_start, UC_PROT_READ | UC_PROT_WRITE)) {
+                return 0;
+            }
+            heap_mapped_end_ = map_end;
+        }
+        heap_bump_cursor_ = addr + aligned_size;
     }
 
-    heap_bump_cursor_ = addr + aligned_size;
-    heap_blocks_[addr] = HeapBlock{addr, alloc_size, heap_mapped_end_};
+    heap_blocks_[addr] = HeapBlock{addr, alloc_size, span};
     if (zero_init) {
         ZeroFill(addr, static_cast<size_t>(aligned_size));
     }
@@ -448,7 +470,42 @@ bool MemoryManager::FreeHeap(uint64_t addr) {
     if (it == heap_blocks_.end()) {
         return false;
     }
+    uint64_t free_addr = it->second.base;
+    uint64_t free_size = it->second.span_size;
     heap_blocks_.erase(it);
+
+    auto erase_size_entry = [&](uint64_t sz, uint64_t a) {
+        auto range = heap_free_by_size_.equal_range(sz);
+        for (auto sit = range.first; sit != range.second; ++sit) {
+            if (sit->second == a) {
+                heap_free_by_size_.erase(sit);
+                break;
+            }
+        }
+    };
+
+    // Coalesce with next adjacent free block
+    auto next_it = heap_free_by_addr_.find(free_addr + free_size);
+    if (next_it != heap_free_by_addr_.end()) {
+        erase_size_entry(next_it->second, next_it->first);
+        free_size += next_it->second;
+        heap_free_by_addr_.erase(next_it);
+    }
+
+    // Coalesce with previous adjacent free block
+    auto pos = heap_free_by_addr_.lower_bound(free_addr);
+    if (pos != heap_free_by_addr_.begin()) {
+        auto prev_it = std::prev(pos);
+        if (prev_it->first + prev_it->second == free_addr) {
+            erase_size_entry(prev_it->second, prev_it->first);
+            free_addr = prev_it->first;
+            free_size += prev_it->second;
+            heap_free_by_addr_.erase(prev_it);
+        }
+    }
+
+    heap_free_by_addr_[free_addr] = free_size;
+    heap_free_by_size_.emplace(free_size, free_addr);
     return true;
 }
 
@@ -461,14 +518,32 @@ uint64_t MemoryManager::HeapBlockSize(uint64_t addr) const {
 }
 
 uint64_t MemoryManager::AllocateCom(uint64_t size, uint64_t alignment) {
+    uint64_t rounded = AlignUp(std::max<uint64_t>(size, 8), 8);
+    if (alignment <= 16) {
+        auto fit = com_free_slots_.find(rounded);
+        if (fit != com_free_slots_.end() && !fit->second.empty()) {
+            uint64_t addr = fit->second.back();
+            fit->second.pop_back();
+            ZeroFill(addr, static_cast<size_t>(rounded));
+            return addr;
+        }
+    }
     uint64_t aligned = AlignUp(com_cursor_, std::max<uint64_t>(alignment, 8));
-    uint64_t end = aligned + AlignUp(size, 8);
+    uint64_t end = aligned + rounded;
     if (end > com_end_) {
         return 0;
     }
     com_cursor_ = end;
     ZeroFill(aligned, static_cast<size_t>(end - aligned));
     return aligned;
+}
+
+void MemoryManager::FreeCom(uint64_t addr, uint64_t size) {
+    if (addr == 0 || size == 0) {
+        return;
+    }
+    uint64_t rounded = AlignUp(std::max<uint64_t>(size, 8), 8);
+    com_free_slots_[rounded].push_back(addr);
 }
 
 bool MemoryManager::ReadBytes(uint64_t addr, void* out, size_t size) const {

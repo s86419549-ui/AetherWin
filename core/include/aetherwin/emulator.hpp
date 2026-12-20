@@ -33,6 +33,15 @@ struct EmulatorConfig {
     std::string jit_status;
 };
 
+struct RuntimeStats {
+    uint64_t jit_used_bytes = 0;
+    uint64_t jit_total_bytes = 0;
+    uint64_t jit_flushes = 0;
+    uint64_t rss_bytes = 0;
+};
+
+using RuntimeStatsCallback = std::function<RuntimeStats()>;
+
 struct GuestMsg {
     uint64_t hwnd = 0;
     uint32_t message = 0;
@@ -77,7 +86,9 @@ public:
     void SetBackends(IRenderBackend* render, IAudioBackend* audio, IInputBackend* input);
     void SetLogCallback(LogCallback cb);
     void SetConsoleOutputCallback(ConsoleOutputCallback cb);
+    void SetRuntimeStatsCallback(RuntimeStatsCallback cb);
     void Configure(const EmulatorConfig& cfg);
+    std::weak_ptr<bool> LifetimeToken() const noexcept { return lifetime_token_; }
 
     bool LoadExecutable(const std::filesystem::path& exe_path, std::string& out_error);
     bool RunToExit(uint32_t max_hle_steps = 5000000);
@@ -144,6 +155,11 @@ public:
     const std::string& CommandLineUtf8() const noexcept { return config_.command_line; }
     bool IsDeterministicClock() const noexcept { return config_.deterministic_clock; }
     void AddD3DTimeUs(uint64_t us) noexcept { frame_d3d_us_ += us; }
+    void IncrementActiveTextures() noexcept { ++active_textures_; }
+    void DecrementActiveTextures() noexcept {
+        if (active_textures_ > 0) --active_textures_;
+    }
+    uint32_t ActiveTextureCount() const noexcept { return active_textures_; }
 
     const std::shared_ptr<hle::ComObjectStore>& CachedComStore() const noexcept { return com_store_cache_; }
     void SetCachedComStore(std::shared_ptr<hle::ComObjectStore> store) { com_store_cache_ = std::move(store); }
@@ -183,6 +199,8 @@ private:
 
     LogCallback log_cb_;
     ConsoleOutputCallback console_cb_;
+    RuntimeStatsCallback runtime_stats_cb_;
+    std::shared_ptr<bool> lifetime_token_;
     EmulatorConfig config_;
 
     std::filesystem::path exe_path_;
@@ -205,6 +223,7 @@ private:
     std::shared_ptr<hle::ComObjectStore> com_store_cache_;
     PerfReporter perf_reporter_;
     uint64_t frame_d3d_us_ = 0;
+    uint32_t active_textures_ = 0;
 
     struct DiagCounter {
         LogLevel level = LogLevel::Warn;
@@ -220,6 +239,7 @@ private:
     bool worker_yielded_ = false;
     std::shared_ptr<GuestThread> active_worker_;
     std::vector<std::shared_ptr<GuestThread>> guest_threads_;
+    std::vector<std::shared_ptr<GuestThread>> worker_snapshot_;
 };
 
 }  // namespace aetherwin

@@ -123,6 +123,9 @@ std::string HleDispatcher::NormalizeDllName(std::string dll) {
     if (dll.rfind("api-ms-win-core-", 0) == 0) {
         return "kernel32.dll";
     }
+    if (dll.rfind("d3dx9_", 0) == 0 || dll == "d3dx9.dll") {
+        return "d3dx9.dll";
+    }
     return dll;
 }
 

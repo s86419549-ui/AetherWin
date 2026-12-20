@@ -371,7 +371,10 @@ struct GameScreenView: View {
             }
         }
         .onChange(of: showLogs) { _, visible in
-            if visible { runner.releaseAllInputs() }
+            if visible {
+                runner.releaseAllInputs()
+                logLines = runner.recentLogLines()
+            }
         }
         .onChange(of: showSettings) { _, visible in
             if visible { runner.releaseAllInputs() }
@@ -388,6 +391,9 @@ struct GameScreenView: View {
         .onReceive(fpsTimer) { _ in
             fpsText = String(format: "%.1f FPS", runner.currentFPS)
             hasPhysicalController = !AetherWinRunner.connectedControllerNames().isEmpty
+            if showLogs {
+                logLines = runner.recentLogLines()
+            }
         }
         .sheet(isPresented: $showSettings) {
             ControllerMappingView(gameName: gameName, exeURL: exeURL) { updated in
@@ -605,10 +611,6 @@ struct GameScreenView: View {
 
     private func startEmulation() {
         activeLogURL = SessionLogger.shared.startSession(for: exeURL)
-        runner.onLogMessage = { line in
-            logLines.append(line)
-            if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
-        }
         runner.onProcessExited = { code in
             let exitLine = "[EXIT] Process exited with code \(code)"
             logLines.append(exitLine)

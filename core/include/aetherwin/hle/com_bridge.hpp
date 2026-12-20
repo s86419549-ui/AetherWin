@@ -38,11 +38,15 @@ public:
 
     uint32_t AddRef(uint64_t obj_addr);
     uint32_t Release(uint64_t obj_addr);
+    void Clear() { objects_.clear(); }
 
 private:
     struct ObjectRecord {
         std::string iface_name;
         uint32_t ref_count = 1;
+        uint64_t slot_size = 0;
+        Emulator* emu = nullptr;
+        std::weak_ptr<bool> emu_alive;
         std::shared_ptr<void> impl;
     };
 

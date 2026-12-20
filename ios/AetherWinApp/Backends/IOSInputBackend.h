@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -60,6 +61,7 @@ private:
     std::unordered_map<std::string, uint8_t> button_bindings_;
     std::vector<uint8_t> turbo_diks_;
     uint32_t poll_tick_ = 0;
+    mutable std::atomic<uint32_t> trace_log_count_{0};
     std::function<void(const std::string&)> log_cb_;
 };
 

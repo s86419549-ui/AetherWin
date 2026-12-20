@@ -1823,6 +1823,256 @@ void RegisterKernel32(Emulator& emu) {
         ctx.GetEmulator().SetLastError(0);
         return static_cast<uint64_t>(it->second.size());
     });
+
+    // --- Locale / Resource / Console / Process APIs (th12.exe compatibility) ---
+    d.Register("kernel32.dll", "GetUserDefaultLCID", CallingConv::Stdcall, 0, [](HleContext&) -> uint64_t {
+        return 0x0411U;  // Japanese (Japan)
+    });
+
+    d.Register("kernel32.dll", "SetConsoleCtrlHandler", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t {
+        return 1;  // TRUE
+    });
+
+    d.Register("kernel32.dll", "CreateProcessA", CallingConv::Stdcall, 10, [](HleContext& ctx) -> uint64_t {
+        uint64_t lpProcessInformation = ctx.Arg(9);
+        if (lpProcessInformation) {
+            ctx.Memory().ZeroFill(lpProcessInformation, ctx.Is64Bit() ? 24 : 16);
+        }
+        ctx.GetEmulator().SetLastError(2);  // ERROR_FILE_NOT_FOUND
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "GetExitCodeProcess", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t lpExitCode = ctx.Arg(1);
+        if (lpExitCode) {
+            ctx.Memory().WriteU32(lpExitCode, 0);
+        }
+        return 1;
+    });
+
+    auto find_pe_resource = [](const MemoryManager& mem, uint64_t base,
+                               uint64_t type_arg, uint64_t name_arg, bool wide,
+                               uint64_t& out_data_va, uint32_t& out_size) -> bool {
+        out_data_va = 0;
+        out_size = 0;
+        if (!base) return false;
+        if (mem.ReadU16(base) != 0x5A4DU) return false;  // 'MZ'
+        uint32_t e_lfanew = mem.ReadU32(base + 0x3C);
+        uint64_t nt = base + e_lfanew;
+        if (mem.ReadU32(nt) != 0x00004550U) return false;  // 'PE\0\0'
+        uint64_t opt = nt + 24;
+        uint16_t magic = mem.ReadU16(opt);
+        uint64_t dd_off = (magic == 0x20BU) ? (opt + 112) : (opt + 96);
+        uint32_t rsrc_rva = mem.ReadU32(dd_off + 2 * 8);
+        uint32_t rsrc_sz = mem.ReadU32(dd_off + 2 * 8 + 4);
+        if (rsrc_rva == 0 || rsrc_sz == 0) return false;
+        uint64_t rsrc_base = base + rsrc_rva;
+
+        auto match_entry = [&](uint64_t dir_addr, uint64_t target, bool is_str_target,
+                               uint64_t& out_offset, bool& out_is_dir) -> bool {
+            uint16_t num_named = mem.ReadU16(dir_addr + 12);
+            uint16_t num_id = mem.ReadU16(dir_addr + 14);
+            uint32_t total = static_cast<uint32_t>(num_named) + num_id;
+            std::u16string target_w;
+            if (is_str_target) {
+                target_w = wide ? mem.ReadWString(target, 256) : Utf8ToUtf16(Cp932ToUtf8(mem.ReadCString(target, 256)));
+            }
+            for (uint32_t i = 0; i < total; ++i) {
+                uint64_t ent = dir_addr + 16 + static_cast<uint64_t>(i) * 8;
+                uint32_t name_field = mem.ReadU32(ent + 0);
+                uint32_t data_field = mem.ReadU32(ent + 4);
+                bool entry_is_str = (name_field & 0x80000000U) != 0;
+                bool matched = false;
+                if (target == 0) {
+                    matched = true;  // First entry wildcard (e.g., language)
+                } else if (is_str_target && entry_is_str) {
+                    uint64_t saddr = rsrc_base + (name_field & 0x7FFFFFFFU);
+                    uint16_t slen = mem.ReadU16(saddr);
+                    std::u16string entry_w;
+                    entry_w.reserve(slen);
+                    for (uint16_t k = 0; k < slen; ++k) {
+                        entry_w.push_back(static_cast<char16_t>(mem.ReadU16(saddr + 2 + k * 2)));
+                    }
+                    if (entry_w.size() == target_w.size()) {
+                        matched = true;
+                        for (size_t k = 0; k < entry_w.size(); ++k) {
+                            char16_t a = entry_w[k];
+                            char16_t b = target_w[k];
+                            if (a >= 'a' && a <= 'z') a -= 32;
+                            if (b >= 'a' && b <= 'z') b -= 32;
+                            if (a != b) { matched = false; break; }
+                        }
+                    }
+                } else if (!is_str_target && !entry_is_str) {
+                    matched = (name_field == static_cast<uint32_t>(target));
+                }
+                if (matched) {
+                    out_is_dir = (data_field & 0x80000000U) != 0;
+                    out_offset = data_field & 0x7FFFFFFFU;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        uint64_t off1 = 0, off2 = 0, off3 = 0;
+        bool dir1 = false, dir2 = false, dir3 = false;
+        if (!match_entry(rsrc_base, type_arg, (type_arg >> 16) != 0, off1, dir1) || !dir1) return false;
+        if (!match_entry(rsrc_base + off1, name_arg, (name_arg >> 16) != 0, off2, dir2) || !dir2) return false;
+        if (!match_entry(rsrc_base + off2, 0, false, off3, dir3) || dir3) return false;
+        uint64_t data_entry = rsrc_base + off3;
+        uint32_t data_rva = mem.ReadU32(data_entry + 0);
+        uint32_t data_sz = mem.ReadU32(data_entry + 4);
+        if (data_rva == 0) return false;
+        out_data_va = base + data_rva;
+        out_size = data_sz;
+        return true;
+    };
+
+    auto register_find_resource = [&](const char* name, bool wide) {
+        d.Register("kernel32.dll", name, CallingConv::Stdcall, 3,
+                   [find_pe_resource, wide](HleContext& ctx) -> uint64_t {
+            uint64_t hmod = ctx.Arg(0);
+            uint64_t lpName = ctx.Arg(1);
+            uint64_t lpType = ctx.Arg(2);
+            uint64_t base = (hmod == 0) ? ctx.GetEmulator().ImageBase() : hmod;
+            uint64_t data_va = 0;
+            uint32_t data_sz = 0;
+            if (!find_pe_resource(ctx.Memory(), base, lpType, lpName, wide, data_va, data_sz)) {
+                ctx.GetEmulator().SetLastError(1813);  // ERROR_RESOURCE_TYPE_NOT_FOUND
+                return 0;
+            }
+            uint64_t hrsrc = ctx.Memory().AllocateHeap(16, true);
+            ctx.Memory().WriteU64(hrsrc + 0, data_va);
+            ctx.Memory().WriteU32(hrsrc + 8, data_sz);
+            return hrsrc;
+        });
+    };
+    register_find_resource("FindResourceA", false);
+    register_find_resource("FindResourceW", true);
+
+    d.Register("kernel32.dll", "LoadResource", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t hResInfo = ctx.Arg(1);
+        return hResInfo;
+    });
+
+    d.Register("kernel32.dll", "LockResource", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint64_t hResData = ctx.Arg(0);
+        if (!hResData) return 0;
+        return ctx.Memory().ReadU64(hResData + 0);
+    });
+
+    d.Register("kernel32.dll", "FreeResource", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t {
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "SizeofResource", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t hResInfo = ctx.Arg(1);
+        if (!hResInfo) return 0;
+        return ctx.Memory().ReadU32(hResInfo + 8);
+    });
+
+    d.Register("kernel32.dll", "FormatMessageA", CallingConv::Stdcall, 7, [](HleContext& ctx) -> uint64_t {
+        uint32_t dwFlags = static_cast<uint32_t>(ctx.Arg(0));
+        uint32_t dwMessageId = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t lpBuffer = ctx.Arg(4);
+        uint32_t nSize = static_cast<uint32_t>(ctx.Arg(5));
+        if (!lpBuffer) return 0;
+        char msg[64];
+        std::snprintf(msg, sizeof(msg), "Error 0x%08X", dwMessageId);
+        size_t len = std::strlen(msg);
+        if ((dwFlags & 0x00000100U) != 0) {  // FORMAT_MESSAGE_ALLOCATE_BUFFER
+            uint64_t buf = ctx.Memory().AllocateHeap(len + 1, true);
+            ctx.Memory().WriteCString(buf, msg);
+            ctx.Memory().WritePointer(lpBuffer, buf);
+            return len;
+        }
+        if (nSize == 0) return 0;
+        std::string trimmed(msg, std::min<size_t>(len, nSize - 1));
+        ctx.Memory().WriteCString(lpBuffer, trimmed);
+        return trimmed.size();
+    });
+
+    d.Register("kernel32.dll", "IsValidCodePage", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        uint32_t cp = static_cast<uint32_t>(ctx.Arg(0));
+        return (cp == 932 || cp == 1252 || cp == 65001 || cp == 20127 || cp == 437) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "FatalAppExitA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        std::string msg = Cp932ToUtf8(ctx.Memory().ReadCString(ctx.Arg(1), 512));
+        ctx.GetEmulator().Log(LogLevel::Error, "[FATAL] FatalAppExitA: " + msg);
+        ctx.GetEmulator().NotifyExitProcess(1);
+        return 0;
+    });
+
+    d.Register("kernel32.dll", "EnumSystemLocalesA", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint64_t cb = ctx.Arg(0);
+        if (!cb) return 0;
+        const char* locales[2] = {"00000411", "00000409"};
+        for (const char* loc : locales) {
+            uint64_t buf = ctx.Memory().AllocateHeap(16, true);
+            ctx.Memory().WriteCString(buf, loc);
+            uint64_t keep = ctx.CallGuestFunction(cb, {buf});
+            ctx.Memory().FreeHeap(buf);
+            if (!keep) break;
+        }
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "IsValidLocale", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        uint32_t lcid = static_cast<uint32_t>(ctx.Arg(0));
+        return (lcid == 0x0411U || lcid == 0x0409U || lcid == 0x0400U || lcid == 0x0800U || lcid == 0x007FU) ? 1 : 0;
+    });
+
+    d.Register("kernel32.dll", "GetLocaleInfoW", CallingConv::Stdcall, 4, [](HleContext& ctx) -> uint64_t {
+        uint32_t lcid = static_cast<uint32_t>(ctx.Arg(0));
+        uint32_t lctype = static_cast<uint32_t>(ctx.Arg(1)) & 0x0FFFFFFFU;
+        uint64_t lpLCData = ctx.Arg(2);
+        int32_t cchData = ctx.ArgI32(3);
+        const bool is_jp = ((lcid & 0x3FFU) == 0x11U) || lcid == 0x0400U || lcid == 0x0800U;
+        std::u16string val;
+        switch (lctype) {
+            case 0x00001004: val = is_jp ? u"932" : u"1252"; break;          // LOCALE_IDEFAULTANSICODEPAGE
+            case 0x0000000B: val = is_jp ? u"932" : u"437"; break;           // LOCALE_IDEFAULTCODEPAGE
+            case 0x00000059: val = is_jp ? u"ja" : u"en"; break;             // LOCALE_SISO639LANGNAME
+            case 0x0000005A: val = is_jp ? u"JP" : u"US"; break;             // LOCALE_SISO3166CTRYNAME
+            case 0x00000002: val = is_jp ? u"Japanese (Japan)" : u"English (United States)"; break;
+            case 0x00001001: val = is_jp ? u"Japanese" : u"English"; break;
+            case 0x00001002: val = is_jp ? u"Japan" : u"United States"; break;
+            default: val = is_jp ? u"JP" : u"US"; break;
+        }
+        uint32_t needed = static_cast<uint32_t>(val.size() + 1);
+        if (cchData == 0) return needed;
+        if (!lpLCData || cchData < static_cast<int32_t>(needed)) return 0;
+        ctx.Memory().WriteWString(lpLCData, val);
+        return needed;
+    });
+
+    d.Register("kernel32.dll", "WriteConsoleA", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t buf = ctx.Arg(1);
+        uint32_t chars = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t written_ptr = ctx.Arg(3);
+        if (buf && chars > 0) {
+            std::string bytes(chars, '\0');
+            ctx.Memory().ReadBytes(buf, bytes.data(), chars);
+            ctx.GetEmulator().EmitConsoleOutput(Cp932ToUtf8(bytes));
+        }
+        if (written_ptr) ctx.Memory().WriteU32(written_ptr, chars);
+        return 1;
+    });
+
+    d.Register("kernel32.dll", "WriteConsoleW", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        uint64_t buf = ctx.Arg(1);
+        uint32_t chars = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t written_ptr = ctx.Arg(3);
+        if (buf && chars > 0) {
+            std::u16string wbuf(chars, u'\0');
+            ctx.Memory().ReadBytes(buf, wbuf.data(), static_cast<size_t>(chars) * 2);
+            ctx.GetEmulator().EmitConsoleOutput(Utf16ToUtf8(wbuf));
+        }
+        if (written_ptr) ctx.Memory().WriteU32(written_ptr, chars);
+        return 1;
+    });
 }
 
 }  // namespace aetherwin::hle

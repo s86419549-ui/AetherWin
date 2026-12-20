@@ -11,6 +11,7 @@ set(AETHERWIN_CORE_SOURCES
     src/cpu_engine.cpp
     src/pe_loader.cpp
     src/vfs.cpp
+    src/image_decoder.cpp
     src/headless_backends.cpp
     src/emulator.cpp
     src/hle/dispatcher.cpp
@@ -22,6 +23,7 @@ set(AETHERWIN_CORE_SOURCES
     src/hle/com_bridge.cpp
     src/hle/d3d_common.cpp
     src/hle/d3d9.cpp
+    src/hle/d3dx9.cpp
     src/hle/d3d8.cpp
     src/hle/dsound.cpp
     src/hle/dinput8.cpp

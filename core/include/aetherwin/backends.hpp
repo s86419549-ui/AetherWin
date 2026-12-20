@@ -124,6 +124,8 @@ struct RenderFrameStats {
     uint32_t drawable_width = 0;
     uint32_t drawable_height = 0;
     bool depth_attached = false;
+    uint32_t active_texture_count = 0;
+    uint32_t active_metal_buffer_count = 0;
 };
 
 class IRenderBackend {

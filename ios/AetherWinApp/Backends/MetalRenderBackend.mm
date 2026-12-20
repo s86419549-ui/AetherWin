@@ -385,6 +385,12 @@ void MetalRenderBackend::EndFrameAndPresent() {
     last_frame_stats_.drawable_width = last_drawable_width_;
     last_frame_stats_.drawable_height = last_drawable_height_;
     last_frame_stats_.depth_attached = last_depth_attached_;
+    last_frame_stats_.active_texture_count = static_cast<uint32_t>(textures_.size());
+    uint32_t active_bufs = 0;
+    for (uint32_t i = 0; i < kMaxInflightFrames; ++i) {
+        if (ring_buffers_[i] != nil) ++active_bufs;
+    }
+    last_frame_stats_.active_metal_buffer_count = active_bufs;
 }
 
 RenderFrameStats MetalRenderBackend::GetLastFrameStats() const {
@@ -491,6 +497,7 @@ id<MTLRenderPipelineState> MetalRenderBackend::GetOrCreatePipeline(
 
 void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     if (!device_ || !command_queue_ || !view) return;
+    @autoreleasepool {
 
     const auto t_wait0 = std::chrono::steady_clock::now();
     if (inflight_sem_) {
@@ -929,6 +936,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     }
     [cb_mtl presentDrawable:drawable];
     [cb_mtl commit];
+    }  // @autoreleasepool
 }
 
 }  // namespace aetherwin

@@ -10,6 +10,7 @@
 #include "aetherwin/hle/crt.hpp"
 #include "aetherwin/hle/d3d8.hpp"
 #include "aetherwin/hle/d3d9.hpp"
+#include "aetherwin/hle/d3dx9.hpp"
 #include "aetherwin/hle/dinput8.hpp"
 #include "aetherwin/hle/dsound.hpp"
 #include "aetherwin/hle/gdi32.hpp"
@@ -31,12 +32,24 @@ struct CallDepthGuard {
 }  // namespace
 
 Emulator::Emulator() {
+    lifetime_token_ = std::make_shared<bool>(true);
     tls_allocated_.assign(128, false);
     tls_values_.assign(128, 0);
 }
 
 Emulator::~Emulator() {
+    if (lifetime_token_) {
+        *lifetime_token_ = false;
+    }
     Stop();
+    if (com_store_cache_) {
+        com_store_cache_->Clear();
+        com_store_cache_.reset();
+    }
+    state_objects_.clear();
+    guest_threads_.clear();
+    worker_snapshot_.clear();
+    active_worker_.reset();
     cpu_.Shutdown();
     memory_.Reset();
 }
@@ -53,6 +66,10 @@ void Emulator::SetLogCallback(LogCallback cb) {
 
 void Emulator::SetConsoleOutputCallback(ConsoleOutputCallback cb) {
     console_cb_ = std::move(cb);
+}
+
+void Emulator::SetRuntimeStatsCallback(RuntimeStatsCallback cb) {
+    runtime_stats_cb_ = std::move(cb);
 }
 
 void Emulator::Configure(const EmulatorConfig& cfg) {
@@ -99,6 +116,8 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     worker_yielded_ = false;
     active_worker_.reset();
     guest_threads_.clear();
+    worker_snapshot_.clear();
+    active_textures_ = 0;
     dispatcher_.Reset();
     std::fill(tls_allocated_.begin(), tls_allocated_.end(), false);
     std::fill(tls_values_.begin(), tls_values_.end(), 0);
@@ -186,6 +205,7 @@ void Emulator::RegisterAllHleModules() {
     hle::RegisterGdi32(*this);
     hle::RegisterWinmm(*this);
     hle::RegisterDirect3D9(*this);
+    hle::RegisterDirect3DX9(*this);
     hle::RegisterDirect3D8(*this);
     hle::RegisterDirectSound(*this);
     hle::RegisterDirectInput8(*this);
@@ -312,6 +332,15 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
         sample.hle_calls = cpu_.ConsumeHleCallCount();
         sample.uc_reads = memory_.ConsumeUcReadCount();
         sample.direct_reads = memory_.ConsumeDirectReadCount();
+        sample.active_textures = rstats.active_texture_count > 0 ? rstats.active_texture_count : active_textures_;
+        sample.metal_bufs = rstats.active_metal_buffer_count;
+        sample.audio_bufs = hle::GetActiveAudioBufferCount(*this);
+        if (runtime_stats_cb_) {
+            RuntimeStats rt = runtime_stats_cb_();
+            sample.jit_used_mb = static_cast<double>(rt.jit_used_bytes) / (1024.0 * 1024.0);
+            sample.jit_flushes = rt.jit_flushes;
+            sample.rss_mb = static_cast<double>(rt.rss_bytes) / (1024.0 * 1024.0);
+        }
         perf_reporter_.RecordFrame(sample);
         std::string perf_line;
         if (perf_reporter_.MaybeEmit(config_.deterministic_clock, perf_line)) {
@@ -625,10 +654,16 @@ void Emulator::StepCooperativeTasks() {
         return;
     }
 
-    std::vector<std::shared_ptr<GuestThread>> snapshot = guest_threads_;
+    worker_snapshot_ = guest_threads_;
     uint64_t now_ms = GetTickCount64();
-    for (const auto& th : snapshot) {
-        if (!th || th->exited || th->suspended || exited_ || faulted_) continue;
+    bool any_exited = false;
+    for (const auto& th : worker_snapshot_) {
+        if (!th || exited_ || faulted_) continue;
+        if (th->exited) {
+            any_exited = true;
+            continue;
+        }
+        if (th->suspended) continue;
         if (th->wait_kind == ThreadWaitKind::Sleep) {
             if (now_ms < th->deadline_ms) continue;
             th->wait_kind = ThreadWaitKind::None;
@@ -666,6 +701,30 @@ void Emulator::StepCooperativeTasks() {
             }
         }
         RunWorkerSlice(th);
+        if (th->exited) {
+            any_exited = true;
+        }
+    }
+    worker_snapshot_.clear();
+    if (any_exited) {
+        auto it = guest_threads_.begin();
+        while (it != guest_threads_.end()) {
+            const auto& th = *it;
+            if (!th || th->exited) {
+                if (th) {
+                    if (th->stack_base) {
+                        memory_.FreeVirtual(th->stack_base);
+                        th->stack_base = 0;
+                    }
+                    th->wait_handles.clear();
+                    th->msg_queue.clear();
+                    th->saved_ctx = CpuContextSnapshot{};
+                }
+                it = guest_threads_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 }
 

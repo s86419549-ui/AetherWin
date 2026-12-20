@@ -73,7 +73,8 @@ uint64_t ComObjectStore::CreateObject(Emulator& emu, const std::string& iface_na
         vtable_cache_[iface_name] = vtable_addr;
     }
 
-    uint64_t obj_addr = mem.AllocateCom(ptr_sz * 2, 16);
+    uint64_t slot_size = ptr_sz * 2;
+    uint64_t obj_addr = mem.AllocateCom(slot_size, 16);
     if (!obj_addr) {
         return 0;
     }
@@ -81,7 +82,7 @@ uint64_t ComObjectStore::CreateObject(Emulator& emu, const std::string& iface_na
     mem.WritePointer(obj_addr, vtable_addr);
     mem.WriteU64(obj_addr + ptr_sz, native_id);
 
-    objects_[obj_addr] = ObjectRecord{iface_name, 1, std::move(impl)};
+    objects_[obj_addr] = ObjectRecord{iface_name, 1, slot_size, &emu, emu.LifetimeToken(), std::move(impl)};
     return obj_addr;
 }
 
@@ -97,7 +98,13 @@ uint32_t ComObjectStore::Release(uint64_t obj_addr) {
     if (it->second.ref_count > 1) {
         return --it->second.ref_count;
     }
+    Emulator* emu = it->second.emu;
+    auto alive = it->second.emu_alive;
+    uint64_t slot_size = it->second.slot_size;
     objects_.erase(it);
+    if (auto sp = alive.lock(); sp && *sp && emu) {
+        emu->Memory().FreeCom(obj_addr, slot_size);
+    }
     return 0;
 }
 

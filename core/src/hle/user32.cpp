@@ -78,7 +78,18 @@ struct User32State {
     std::array<uint8_t, 256> prev_dik{};
     MouseState prev_mouse{};
     int32_t cursor_count = 1;
+    uint32_t input_trace_count = 0;
 };
+
+constexpr size_t kMaxMsgQueueSize = 256;
+constexpr uint32_t kMaxInputTraceLogs = 32;
+
+inline void PushMsgBounded(std::deque<QueuedMsg>& q, const QueuedMsg& msg) {
+    if (q.size() >= kMaxMsgQueueSize) {
+        q.pop_front();
+    }
+    q.push_back(msg);
+}
 
 std::string ToLowerStr(std::string s) {
     for (char& c : s) {
@@ -116,10 +127,13 @@ void PollInputIntoQueue(Emulator& emu, User32State& st) {
             bool cur_down = (cur_dik[d] & 0x80) != 0;
             if (prev_down != cur_down) {
                 uint8_t vk = DikToVk(static_cast<uint8_t>(d));
-                char kb[96];
-                std::snprintf(kb, sizeof(kb), "[INPUT][TRACE] Keyboard key=0x%02X(VK=0x%02X) %s",
-                              d, vk, cur_down ? "down" : "up");
-                emu.Log(LogLevel::Info, kb);
+                if (st.input_trace_count < kMaxInputTraceLogs) {
+                    ++st.input_trace_count;
+                    char kb[96];
+                    std::snprintf(kb, sizeof(kb), "[INPUT][TRACE] Keyboard key=0x%02X(VK=0x%02X) %s",
+                                  d, vk, cur_down ? "down" : "up");
+                    emu.Log(LogLevel::Info, kb);
+                }
                 if (vk != 0) {
                     QueuedMsg m{};
                     m.hwnd = target_hwnd;
@@ -130,7 +144,7 @@ void PollInputIntoQueue(Emulator& emu, User32State& st) {
                     m.time = now_ms;
                     m.pt_x = cur_mouse.x;
                     m.pt_y = cur_mouse.y;
-                    st.msg_queue.push_back(m);
+                    PushMsgBounded(st.msg_queue, m);
                 }
             }
         }
@@ -138,20 +152,20 @@ void PollInputIntoQueue(Emulator& emu, User32State& st) {
         uint64_t lparam_pos = (static_cast<uint64_t>(static_cast<uint16_t>(cur_mouse.y)) << 16) |
                               static_cast<uint16_t>(cur_mouse.x);
         if (cur_mouse.x != st.prev_mouse.x || cur_mouse.y != st.prev_mouse.y) {
-            st.msg_queue.push_back(QueuedMsg{target_hwnd, WM_MOUSEMOVE, cur_mouse.buttons, lparam_pos,
-                                             now_ms, cur_mouse.x, cur_mouse.y});
+            PushMsgBounded(st.msg_queue, QueuedMsg{target_hwnd, WM_MOUSEMOVE, cur_mouse.buttons, lparam_pos,
+                                                   now_ms, cur_mouse.x, cur_mouse.y});
         }
         bool prev_l = (st.prev_mouse.buttons & 1U) != 0;
         bool cur_l = (cur_mouse.buttons & 1U) != 0;
         if (prev_l != cur_l) {
-            st.msg_queue.push_back(QueuedMsg{target_hwnd, cur_l ? WM_LBUTTONDOWN : WM_LBUTTONUP,
-                                             cur_mouse.buttons, lparam_pos, now_ms, cur_mouse.x, cur_mouse.y});
+            PushMsgBounded(st.msg_queue, QueuedMsg{target_hwnd, cur_l ? WM_LBUTTONDOWN : WM_LBUTTONUP,
+                                                   cur_mouse.buttons, lparam_pos, now_ms, cur_mouse.x, cur_mouse.y});
         }
         bool prev_r = (st.prev_mouse.buttons & 2U) != 0;
         bool cur_r = (cur_mouse.buttons & 2U) != 0;
         if (prev_r != cur_r) {
-            st.msg_queue.push_back(QueuedMsg{target_hwnd, cur_r ? WM_RBUTTONDOWN : WM_RBUTTONUP,
-                                             cur_mouse.buttons, lparam_pos, now_ms, cur_mouse.x, cur_mouse.y});
+            PushMsgBounded(st.msg_queue, QueuedMsg{target_hwnd, cur_r ? WM_RBUTTONDOWN : WM_RBUTTONUP,
+                                                   cur_mouse.buttons, lparam_pos, now_ms, cur_mouse.x, cur_mouse.y});
         }
     }
 
@@ -610,7 +624,7 @@ void RegisterUser32(Emulator& emu) {
         q.hwnd = st->primary_hwnd;
         q.message = WM_QUIT;
         q.wparam = static_cast<uint64_t>(st->quit_code);
-        st->msg_queue.push_back(q);
+        PushMsgBounded(st->msg_queue, q);
         return 0;
     });
 
@@ -621,7 +635,7 @@ void RegisterUser32(Emulator& emu) {
         m.message = static_cast<uint32_t>(ctx.Arg(1));
         m.wparam = ctx.Arg(2);
         m.lparam = ctx.Arg(3);
-        st->msg_queue.push_back(m);
+        PushMsgBounded(st->msg_queue, m);
         return 1;
     };
     d.Register("user32.dll", "PostMessageA", CallingConv::Stdcall, 4, post_msg);
@@ -846,7 +860,7 @@ void RegisterUser32(Emulator& emu) {
         m.message = msg;
         m.wparam = wp;
         m.lparam = lp;
-        st->msg_queue.push_back(m);
+        PushMsgBounded(st->msg_queue, m);
         return 1;
     };
     d.Register("user32.dll", "PostThreadMessageA", CallingConv::Stdcall, 4, post_thread_msg);
@@ -897,6 +911,57 @@ void RegisterUser32(Emulator& emu) {
         return static_cast<uint64_t>(handles.size());
     });
     d.Register("user32.dll", "SetCursor", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 0; });
+
+    // --- Dialog / Window / Text APIs (th12.exe compatibility) ---
+    d.Register("user32.dll", "DialogBoxParamA", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().LogOnceOrCount(
+            LogLevel::Info, "USER32:DialogBoxParamA",
+            "[USER32] DialogBoxParamA auto-accepted (IDOK=1) to skip startup dialog");
+        return 1;  // IDOK
+    });
+    d.Register("user32.dll", "DialogBoxParamW", CallingConv::Stdcall, 5, [](HleContext& ctx) -> uint64_t {
+        ctx.GetEmulator().LogOnceOrCount(
+            LogLevel::Info, "USER32:DialogBoxParamW",
+            "[USER32] DialogBoxParamW auto-accepted (IDOK=1) to skip startup dialog");
+        return 1;  // IDOK
+    });
+    d.Register("user32.dll", "EndDialog", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 1; });
+    d.Register("user32.dll", "GetDlgItem", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("user32.dll", "IsDlgButtonChecked", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("user32.dll", "FindWindowA", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("user32.dll", "FindWindowW", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t { return 0; });
+    d.Register("user32.dll", "SetForegroundWindow", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
+
+    auto draw_text_common = [](HleContext& ctx, bool wide) -> uint64_t {
+        uint64_t text_ptr = ctx.Arg(1);
+        int32_t count = ctx.ArgI32(2);
+        uint64_t rect_ptr = ctx.Arg(3);
+        uint32_t format = static_cast<uint32_t>(ctx.Arg(4));
+        size_t len = 0;
+        if (text_ptr) {
+            if (count >= 0) {
+                len = static_cast<size_t>(count);
+            } else if (wide) {
+                len = ctx.Memory().ReadWString(text_ptr, 4096).size();
+            } else {
+                len = ctx.Memory().ReadCString(text_ptr, 4096).size();
+            }
+        }
+        constexpr int32_t kLineHeight = 16;
+        if ((format & 0x00000400U) != 0 && rect_ptr) {  // DT_CALCRECT
+            int32_t left = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 0));
+            int32_t top = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 4));
+            ctx.Memory().WriteU32(rect_ptr + 8, static_cast<uint32_t>(left + static_cast<int32_t>(len) * 8));
+            ctx.Memory().WriteU32(rect_ptr + 12, static_cast<uint32_t>(top + kLineHeight));
+        }
+        return static_cast<uint64_t>(kLineHeight);
+    };
+    d.Register("user32.dll", "DrawTextA", CallingConv::Stdcall, 5, [draw_text_common](HleContext& ctx) -> uint64_t {
+        return draw_text_common(ctx, false);
+    });
+    d.Register("user32.dll", "DrawTextW", CallingConv::Stdcall, 5, [draw_text_common](HleContext& ctx) -> uint64_t {
+        return draw_text_common(ctx, true);
+    });
 }
 
 }  // namespace aetherwin::hle

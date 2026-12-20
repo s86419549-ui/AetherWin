@@ -528,8 +528,13 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         tex->format = fmt;
         tex->pitch = w * D3DDeviceState::BytesPerPixel(fmt);
         tex->owner_device_com = ctx.Arg(0);
+        tex->owner_emu = &ctx.GetEmulator();
+        tex->emu_alive = ctx.GetEmulator().LifetimeToken();
         if (auto* rb = ctx.GetEmulator().RenderBackend()) {
             tex->backend_handle = rb->CreateTexture(w, h);
+            if (tex->backend_handle != 0) {
+                ctx.GetEmulator().IncrementActiveTextures();
+            }
         }
         if (auto dev = GetComStore(ctx.GetEmulator())->GetImpl<D3DDeviceState>(ctx.Arg(0))) {
             dev->NotifyTextureCreated(w, h, fmt);
@@ -545,6 +550,8 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         auto vb = std::make_shared<D3DBufferImpl>();
         vb->length = len;
         vb->fvf = fvf;
+        vb->owner_emu = &ctx.GetEmulator();
+        vb->emu_alive = ctx.GetEmulator().LifetimeToken();
         vb->guest_buf = ctx.Memory().AllocateHeap(std::max<uint32_t>(len, 16), true);
         ctx.Memory().WritePointer(ppvb, CreateBuffer8Com(ctx.GetEmulator(), "IDirect3DVertexBuffer8", vb));
         return 0;
@@ -557,6 +564,8 @@ uint64_t CreateDevice8Com(Emulator& emu, uint64_t parent_d3d8, uint32_t adapter,
         auto ib = std::make_shared<D3DBufferImpl>();
         ib->length = len;
         ib->format = fmt;
+        ib->owner_emu = &ctx.GetEmulator();
+        ib->emu_alive = ctx.GetEmulator().LifetimeToken();
         ib->guest_buf = ctx.Memory().AllocateHeap(std::max<uint32_t>(len, 16), true);
         ctx.Memory().WritePointer(ppib, CreateBuffer8Com(ctx.GetEmulator(), "IDirect3DIndexBuffer8", ib));
         return 0;

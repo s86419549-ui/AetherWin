@@ -41,7 +41,7 @@ struct VirtualAllocBlock {
 struct HeapBlock {
     uint64_t base = 0;
     uint64_t size = 0;
-    uint64_t mapped_end = 0;
+    uint64_t span_size = 0;
 };
 
 class MemoryManager {
@@ -66,6 +66,7 @@ public:
     uint64_t HeapBlockSize(uint64_t addr) const;
 
     uint64_t AllocateCom(uint64_t size, uint64_t alignment = 16);
+    void FreeCom(uint64_t addr, uint64_t size);
 
     const uint8_t* TranslateGuestPtr(uint64_t addr, size_t size) const;
     uint8_t* TranslateGuestPtrWritable(uint64_t addr, size_t size, bool allow_exec = false);
@@ -126,6 +127,9 @@ private:
     std::map<uint64_t, MemRegion> regions_;
     std::map<uint64_t, VirtualAllocBlock> virtual_blocks_;
     std::map<uint64_t, HeapBlock> heap_blocks_;
+    std::map<uint64_t, uint64_t> heap_free_by_addr_;
+    std::multimap<uint64_t, uint64_t> heap_free_by_size_;
+    std::map<uint64_t, std::vector<uint64_t>> com_free_slots_;
 
     mutable RegionCacheSlot cache_[2]{};
     mutable uint8_t cache_next_ = 0;

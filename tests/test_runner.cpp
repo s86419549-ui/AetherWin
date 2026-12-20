@@ -10,6 +10,7 @@
 #include "aetherwin/headless_backends.hpp"
 #include "aetherwin/hle/d3d_common.hpp"
 #include "aetherwin/hle/dsound.hpp"
+#include "aetherwin/image_decoder.hpp"
 #include "aetherwin/input_keys.hpp"
 #include "aetherwin/perf_stats.hpp"
 #include "aetherwin/render_opt.hpp"
@@ -1339,6 +1340,169 @@ void RunSuitePerfOpt() {
           "perf_opt zero-alloc HLE ring buffer preserved recent API names in BuildStateDump");
 }
 
+void RunSuiteTh12Perf() {
+    std::cout << "=== Running Th12Perf Suite ===\n";
+
+    // 1. Unit tests for pure C++ image decoder (PNG & BMP)
+    {
+        static const uint8_t kPng2x2[77] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xB6, 0x0D,
+            0x24, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+            0xFF, 0x3F, 0x08, 0x31, 0x00, 0x49, 0x10, 0x1B,
+            0x00, 0x4F, 0xC2, 0x08, 0xF8, 0xC8, 0x89, 0x27,
+            0x78, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E,
+            0x44, 0xAE, 0x42, 0x60, 0x82
+        };
+        aetherwin::DecodedImage img;
+        Check(aetherwin::DecodeImageFromMemory(kPng2x2, sizeof(kPng2x2), img),
+              "th12_perf DecodeImageFromMemory decodes 2x2 RGBA PNG");
+        Check(img.width == 2 && img.height == 2 && img.format == aetherwin::ImageFormat::Png &&
+                  img.rgba.size() == 16 &&
+                  img.rgba[0] == 255 && img.rgba[1] == 0 && img.rgba[2] == 0 && img.rgba[3] == 255 &&
+                  img.rgba[4] == 255 && img.rgba[5] == 0 && img.rgba[6] == 255 && img.rgba[7] == 255 &&
+                  img.rgba[8] == 0 && img.rgba[9] == 255 && img.rgba[10] == 0 && img.rgba[11] == 255 &&
+                  img.rgba[12] == 0 && img.rgba[13] == 0 && img.rgba[14] == 255 && img.rgba[15] == 255,
+              "th12_perf PNG decoded pixel values exact");
+
+        // Minimal 2x1 24-bit BI_RGB BMP (bottom-up)
+        std::vector<uint8_t> bmp(54 + 8, 0);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 2;  // width = 2
+        bmp[22] = 1;  // height = 1
+        bmp[26] = 1;  // planes = 1
+        bmp[28] = 24; // bpp = 24
+        // Pixel (0,0): Blue (BGR: FF,00,00); Pixel (1,0): Red (BGR: 00,00,FF)
+        bmp[54] = 0xFF; bmp[55] = 0x00; bmp[56] = 0x00;
+        bmp[57] = 0x00; bmp[58] = 0x00; bmp[59] = 0xFF;
+        aetherwin::DecodedImage bimg;
+        Check(aetherwin::DecodeImageFromMemory(bmp.data(), bmp.size(), bimg) &&
+                  bimg.width == 2 && bimg.height == 1 && bimg.format == aetherwin::ImageFormat::Bmp &&
+                  bimg.rgba[0] == 0 && bimg.rgba[2] == 255 &&
+                  bimg.rgba[4] == 255 && bimg.rgba[6] == 0,
+              "th12_perf DecodeImageFromMemory decodes 24-bit BMP");
+    }
+
+    // 2. Verify all 41 th12.exe IAT APIs are registered & free-list heap/COM reuse works
+    fs::path exe_path = fs::path(AETHERWIN_FIXTURES_BIN_DIR) / "th12_perf_test_x86.exe";
+    Check(fs::exists(exe_path), "th12_perf fixture exists: " + exe_path.string());
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    std::vector<std::string> logs;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        logs.push_back(msg);
+        if (lvl == aetherwin::LogLevel::Error) {
+            std::cerr << "  [th12_perf] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(exe_path, load_err), "th12_perf LoadExecutable (" + load_err + ")");
+
+    // MemoryManager free-list coalescing & FreeCom unit checks
+    {
+        uint64_t p1 = emu.Memory().AllocateHeap(256, true);
+        uint64_t p2 = emu.Memory().AllocateHeap(256, true);
+        emu.Memory().FreeHeap(p1);
+        emu.Memory().FreeHeap(p2);
+        uint64_t p_merged = emu.Memory().AllocateHeap(512, false);
+        Check(p_merged == p1, "th12_perf MemoryManager coalesces freed adjacent heap blocks");
+        emu.Memory().FreeHeap(p_merged);
+
+        uint64_t c1 = emu.Memory().AllocateCom(16, 16);
+        emu.Memory().FreeCom(c1, 16);
+        uint64_t c2 = emu.Memory().AllocateCom(16, 16);
+        Check(c2 == c1, "th12_perf MemoryManager FreeCom reuses COM slots");
+        emu.Memory().FreeCom(c2, 16);
+    }
+
+    const auto& disp = emu.Dispatcher();
+    const char* d3dx_apis[] = {
+        "D3DXMatrixLookAtLH", "D3DXMatrixPerspectiveFovLH", "D3DXMatrixMultiply",
+        "D3DXMatrixTranslation", "D3DXMatrixRotationX", "D3DXMatrixRotationY",
+        "D3DXMatrixRotationZ", "D3DXVec3Normalize", "D3DXVec2Normalize",
+        "D3DXVec3Transform", "D3DXVec3Project", "D3DXVec3ProjectArray",
+        "D3DXCreateTexture", "D3DXCreateTextureFromFileInMemoryEx",
+        "D3DXLoadSurfaceFromFileInMemory", "D3DXLoadSurfaceFromMemory",
+        "D3DXLoadSurfaceFromSurface"
+    };
+    const char* u32_apis[] = {
+        "DialogBoxParamA", "EndDialog", "GetDlgItem", "IsDlgButtonChecked",
+        "FindWindowA", "SetForegroundWindow", "DrawTextA"
+    };
+    const char* k32_apis[] = {
+        "GetUserDefaultLCID", "SetConsoleCtrlHandler", "CreateProcessA",
+        "GetExitCodeProcess", "FindResourceA", "LoadResource", "LockResource",
+        "FreeResource", "SizeofResource", "FormatMessageA", "IsValidCodePage",
+        "FatalAppExitA", "EnumSystemLocalesA", "IsValidLocale", "GetLocaleInfoW",
+        "WriteConsoleA", "WriteConsoleW"
+    };
+    bool all_41 = true;
+    for (const char* fn : d3dx_apis) {
+        if (!disp.IsImplemented("d3dx9_40.dll", fn)) {
+            std::cerr << "  missing d3dx9_40.dll!" << fn << "\n";
+            all_41 = false;
+        }
+    }
+    for (const char* fn : u32_apis) {
+        if (!disp.IsImplemented("user32.dll", fn)) {
+            std::cerr << "  missing user32.dll!" << fn << "\n";
+            all_41 = false;
+        }
+    }
+    for (const char* fn : k32_apis) {
+        if (!disp.IsImplemented("kernel32.dll", fn)) {
+            std::cerr << "  missing kernel32.dll!" << fn << "\n";
+            all_41 = false;
+        }
+    }
+    Check(all_41, "th12_perf all 41 th12.exe IAT imports implemented");
+
+    for (int f = 0; f < 400 && !emu.HasExited() && !emu.HasFaulted(); ++f) {
+        emu.RunFrame();
+    }
+    Check(!emu.HasFaulted() && emu.HasExited() && emu.ExitCode() == 0,
+          "th12_perf ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("TH12_PERF_OK") != std::string::npos,
+          "th12_perf guest OK (" + console_out + ")");
+    Check(render.Textures().size() <= 4,
+          "th12_perf released textures freed from backend (remaining=" + std::to_string(render.Textures().size()) + ")");
+    uint32_t audio_bufs = aetherwin::hle::GetActiveAudioBufferCount(emu);
+    Check(audio_bufs <= 2,
+          "th12_perf released DirectSound buffers pruned (remaining=" + std::to_string(audio_bufs) + ")");
+
+    bool found_ext_perf = false;
+    for (const auto& l : logs) {
+        if (l.find("[PERF]") != std::string::npos &&
+            l.find("activeTex=") != std::string::npos &&
+            l.find("metalBufs=") != std::string::npos &&
+            l.find("audioBufs=") != std::string::npos &&
+            l.find("jitUsedMB=") != std::string::npos &&
+            l.find("jitFlushes=") != std::string::npos &&
+            l.find("rssMB=") != std::string::npos) {
+            found_ext_perf = true;
+            std::cout << "  " << l << "\n";
+            break;
+        }
+    }
+    Check(found_ext_perf, "th12_perf [PERF] includes activeTex/metalBufs/audioBufs/jitUsedMB/jitFlushes/rssMB");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1384,6 +1548,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "perf_opt" || suite == "all") {
         RunSuitePerfOpt();
+    }
+    if (suite == "th12_perf" || suite == "all") {
+        RunSuiteTh12Perf();
     }
 
     return g_failed ? 1 : 0;

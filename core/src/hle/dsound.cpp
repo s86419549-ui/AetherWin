@@ -28,9 +28,19 @@ constexpr uint32_t kDsbpnOffsetStop = 0xFFFFFFFFU;
 struct SharedPcmBuffer {
     uint64_t guest_buf = 0;
     uint32_t buffer_bytes = 0;
+    Emulator* owner_emu = nullptr;
+    std::weak_ptr<bool> emu_alive;
     std::vector<uint8_t> host_pcm;
     uint64_t unlock_write_count = 0;
     uint64_t total_bytes_written = 0;
+
+    ~SharedPcmBuffer() {
+        auto alive = emu_alive.lock();
+        if (alive && *alive && owner_emu && guest_buf != 0) {
+            owner_emu->Memory().FreeHeap(guest_buf);
+            guest_buf = 0;
+        }
+    }
 };
 
 struct NotifyPosition {
@@ -444,7 +454,25 @@ std::vector<ComMethodDesc> BuildSoundBufferMethods(const std::shared_ptr<DirectS
             return 0;
         }},
         {"AddRef", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->AddRef(ctx.Arg(0)); }},
-        {"Release", 1, [](HleContext& ctx) -> uint64_t { return GetComStore(ctx.GetEmulator())->Release(ctx.Arg(0)); }},
+        {"Release", 1, [resolve_st](HleContext& ctx) -> uint64_t {
+            uint64_t obj = ctx.Arg(0);
+            auto store = GetComStore(ctx.GetEmulator());
+            auto buf = store->GetImpl<SoundBufferImpl>(obj);
+            uint32_t refs = store->Release(obj);
+            if (refs == 0 && buf) {
+                auto st = resolve_st(ctx.GetEmulator());
+                std::lock_guard<std::mutex> lock(st->mu);
+                buf->playing = false;
+                buf->looping = false;
+                buf->fading_out = false;
+                buf->notify_positions.clear();
+                auto it = std::find(st->buffers.begin(), st->buffers.end(), buf);
+                if (it != st->buffers.end()) {
+                    st->buffers.erase(it);
+                }
+            }
+            return refs;
+        }},
         {"GetCaps", 2, [](HleContext& ctx) -> uint64_t {
             auto buf = GetComStore(ctx.GetEmulator())->GetImpl<SoundBufferImpl>(ctx.Arg(0));
             uint64_t p = ctx.Arg(1);
@@ -763,6 +791,8 @@ uint64_t CreateDirectSound8Object(Emulator& emu) {
             }
             auto pcm = std::make_shared<SharedPcmBuffer>();
             pcm->buffer_bytes = alloc_bytes;
+            pcm->owner_emu = &ctx.GetEmulator();
+            pcm->emu_alive = ctx.GetEmulator().LifetimeToken();
             pcm->guest_buf = mem.AllocateHeap(alloc_bytes, true);
             pcm->host_pcm.assign(alloc_bytes, 0);
             impl->shared_pcm = std::move(pcm);
@@ -867,6 +897,13 @@ float ApplySoftClip(float x, bool& clipped) {
     float shaped = kThreshold + kHeadroom * std::tanh(excess);
     float signed_val = (x < 0.0f) ? -shaped : shaped;
     return std::clamp(signed_val, -1.0f, 1.0f);
+}
+
+uint32_t GetActiveAudioBufferCount(Emulator& emu) {
+    auto st = emu.GetStateObject<DirectSoundState>("dsound");
+    if (!st) return 0;
+    std::lock_guard<std::mutex> lock(st->mu);
+    return static_cast<uint32_t>(st->buffers.size());
 }
 
 void PumpDirectSoundFrame(Emulator& emu, size_t frame_count) {

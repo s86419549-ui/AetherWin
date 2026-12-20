@@ -41,9 +41,11 @@ def patch_unicorn_h(root: pathlib.Path) -> None:
         "*/\n"
         "UNICORN_EXPORT\n"
         "void uc_ios_set_jit_pool(void *rx_base, void *rw_base, size_t size);\n\n"
+        "UNICORN_EXPORT\n"
+        "void uc_ios_get_jit_stats(uint64_t *used_bytes, uint64_t *total_bytes, uint64_t *flush_count);\n\n"
         "#ifdef __cplusplus"
     )
-    updated = replace_once(content, anchor, replacement, "unicorn.h:uc_ios_set_jit_pool", "uc_ios_set_jit_pool")
+    updated = replace_once(content, anchor, replacement, "unicorn.h:uc_ios_set_jit_pool", "uc_ios_get_jit_stats")
     if updated != content:
         write_text(path, updated)
 
@@ -64,7 +66,9 @@ def patch_uc_c(root: pathlib.Path) -> None:
         "void *uc_ios_jit_rx_base = NULL;\n"
         "void *uc_ios_jit_rw_base = NULL;\n"
         "size_t uc_ios_jit_pool_size = 0;\n"
-        "ptrdiff_t uc_tcg_splitwx_diff = 0;\n\n"
+        "ptrdiff_t uc_tcg_splitwx_diff = 0;\n"
+        "volatile uint64_t uc_ios_jit_used_bytes = 0;\n"
+        "volatile uint64_t uc_ios_jit_flush_count = 0;\n\n"
         "UNICORN_EXPORT\n"
         "void uc_ios_set_jit_pool(void *rx_base, void *rw_base, size_t size)\n"
         "{\n"
@@ -73,15 +77,26 @@ def patch_uc_c(root: pathlib.Path) -> None:
         "        uc_ios_jit_rw_base = rw_base;\n"
         "        uc_ios_jit_pool_size = size;\n"
         "        uc_tcg_splitwx_diff = (intptr_t)rw_base - (intptr_t)rx_base;\n"
+        "        uc_ios_jit_used_bytes = 0;\n"
+        "        uc_ios_jit_flush_count = 0;\n"
         "    } else {\n"
         "        uc_ios_jit_rx_base = NULL;\n"
         "        uc_ios_jit_rw_base = NULL;\n"
         "        uc_ios_jit_pool_size = 0;\n"
         "        uc_tcg_splitwx_diff = 0;\n"
+        "        uc_ios_jit_used_bytes = 0;\n"
+        "        uc_ios_jit_flush_count = 0;\n"
         "    }\n"
+        "}\n\n"
+        "UNICORN_EXPORT\n"
+        "void uc_ios_get_jit_stats(uint64_t *used_bytes, uint64_t *total_bytes, uint64_t *flush_count)\n"
+        "{\n"
+        "    if (used_bytes) *used_bytes = __atomic_load_n(&uc_ios_jit_used_bytes, __ATOMIC_RELAXED);\n"
+        "    if (total_bytes) *total_bytes = (uint64_t)uc_ios_jit_pool_size;\n"
+        "    if (flush_count) *flush_count = __atomic_load_n(&uc_ios_jit_flush_count, __ATOMIC_RELAXED);\n"
         "}\n"
     )
-    content = replace_once(content, anchor_vars, replacement_vars, "uc.c:splitwx_globals", "uc_tcg_splitwx_diff")
+    content = replace_once(content, anchor_vars, replacement_vars, "uc.c:splitwx_globals", "uc_ios_get_jit_stats")
 
     anchor_save = (
         "static void save_jit_state(uc_engine *uc)\n"
@@ -247,13 +262,15 @@ def patch_translate_all_c(root: pathlib.Path) -> None:
         "#if defined(__APPLE__)\n"
         "#include <TargetConditionals.h>\n"
         "#endif\n"
+        "extern volatile uint64_t uc_ios_jit_used_bytes;\n"
+        "extern volatile uint64_t uc_ios_jit_flush_count;\n"
     )
     content = replace_once(
         content,
         anchor_inc,
         replacement_inc,
         "translate-all.c:TargetConditionals",
-        "<TargetConditionals.h>",
+        "extern volatile uint64_t uc_ios_jit_used_bytes;",
     )
 
     anchor_restore_p = "    uint8_t *p = (uint8_t *)tb->tc.ptr + tb->tc.size;\n"
@@ -330,13 +347,34 @@ def patch_translate_all_c(root: pathlib.Path) -> None:
     )
 
     anchor_tb_ptr = "    gen_code_buf = tcg_ctx->code_gen_ptr;\n    tb->tc.ptr = gen_code_buf;\n"
-    replacement_tb_ptr = "    gen_code_buf = tcg_ctx->code_gen_ptr;\n    tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);\n"
+    replacement_tb_ptr = (
+        "    gen_code_buf = tcg_ctx->code_gen_ptr;\n"
+        "    tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);\n"
+        "    if (tcg_ctx->code_gen_buffer && tcg_ctx->code_gen_ptr >= tcg_ctx->code_gen_buffer) {\n"
+        "        uint64_t used = (uint64_t)((uintptr_t)tcg_ctx->code_gen_ptr - (uintptr_t)tcg_ctx->code_gen_buffer);\n"
+        "        __atomic_store_n(&uc_ios_jit_used_bytes, used, __ATOMIC_RELAXED);\n"
+        "    }\n"
+    )
     content = replace_once(
         content,
         anchor_tb_ptr,
         replacement_tb_ptr,
         "translate-all.c:tb_tc_ptr",
-        "tb->tc.ptr = tcg_splitwx_to_rx(gen_code_buf);",
+        "__atomic_store_n(&uc_ios_jit_used_bytes",
+    )
+
+    anchor_flush = "    cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;\n"
+    replacement_flush = (
+        "    cpu->uc->tcg_ctx->tb_ctx.tb_flush_count = cpu->uc->tcg_ctx->tb_ctx.tb_flush_count + 1;\n"
+        "    __atomic_fetch_add(&uc_ios_jit_flush_count, 1, __ATOMIC_RELAXED);\n"
+        "    __atomic_store_n(&uc_ios_jit_used_bytes, 0, __ATOMIC_RELAXED);\n"
+    )
+    content = replace_once(
+        content,
+        anchor_flush,
+        replacement_flush,
+        "translate-all.c:tb_flush_stats",
+        "__atomic_fetch_add(&uc_ios_jit_flush_count",
     )
 
     anchor_exec_change = (

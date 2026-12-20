@@ -21,6 +21,12 @@ struct PerfFrameSample {
     uint64_t hle_calls = 0;
     uint64_t uc_reads = 0;
     uint64_t direct_reads = 0;
+    uint32_t active_textures = 0;
+    uint32_t metal_bufs = 0;
+    uint32_t audio_bufs = 0;
+    double jit_used_mb = 0.0;
+    uint64_t jit_flushes = 0;
+    double rss_mb = 0.0;
 };
 
 class PerfReporter {
@@ -54,6 +60,12 @@ public:
         sum_.hle_calls += sample.hle_calls;
         sum_.uc_reads += sample.uc_reads;
         sum_.direct_reads += sample.direct_reads;
+        last_active_textures_ = sample.active_textures;
+        last_metal_bufs_ = sample.metal_bufs;
+        last_audio_bufs_ = sample.audio_bufs;
+        last_jit_used_mb_ = sample.jit_used_mb;
+        last_jit_flushes_ = sample.jit_flushes;
+        last_rss_mb_ = sample.rss_mb;
     }
 
     bool MaybeEmit(bool deterministic_clock, std::string& out_line) {
@@ -94,21 +106,27 @@ public:
         unsigned long long avg_hle = static_cast<unsigned long long>(sum_.hle_calls / window_frames_);
         unsigned long long avg_uc_reads = static_cast<unsigned long long>(sum_.uc_reads / window_frames_);
 
-        char buf[320];
+        char buf[480];
         if (avg_pre_draws > avg_draws) {
             std::snprintf(
                 buf, sizeof(buf),
                 "[PERF] fps=%.1f frameMs=%.1f (cpuEmu=%.1f d3d=%.1f metalEncode=%.1f presentWait=%.1f) "
-                "draws=%llu preDraws=%llu verts=%llu psoSwitches=%llu bufAllocs=%llu hleCalls=%llu ucReads=%llu",
+                "draws=%llu preDraws=%llu verts=%llu psoSwitches=%llu bufAllocs=%llu hleCalls=%llu ucReads=%llu "
+                "activeTex=%u metalBufs=%u audioBufs=%u jitUsedMB=%.1f jitFlushes=%llu rssMB=%.1f",
                 fps, avg_frame_ms, avg_cpu_ms, avg_d3d_ms, avg_encode_ms, avg_wait_ms,
-                avg_draws, avg_pre_draws, avg_verts, avg_pso, avg_buf_allocs, avg_hle, avg_uc_reads);
+                avg_draws, avg_pre_draws, avg_verts, avg_pso, avg_buf_allocs, avg_hle, avg_uc_reads,
+                last_active_textures_, last_metal_bufs_, last_audio_bufs_,
+                last_jit_used_mb_, static_cast<unsigned long long>(last_jit_flushes_), last_rss_mb_);
         } else {
             std::snprintf(
                 buf, sizeof(buf),
                 "[PERF] fps=%.1f frameMs=%.1f (cpuEmu=%.1f d3d=%.1f metalEncode=%.1f presentWait=%.1f) "
-                "draws=%llu verts=%llu psoSwitches=%llu bufAllocs=%llu hleCalls=%llu ucReads=%llu",
+                "draws=%llu verts=%llu psoSwitches=%llu bufAllocs=%llu hleCalls=%llu ucReads=%llu "
+                "activeTex=%u metalBufs=%u audioBufs=%u jitUsedMB=%.1f jitFlushes=%llu rssMB=%.1f",
                 fps, avg_frame_ms, avg_cpu_ms, avg_d3d_ms, avg_encode_ms, avg_wait_ms,
-                avg_draws, avg_verts, avg_pso, avg_buf_allocs, avg_hle, avg_uc_reads);
+                avg_draws, avg_verts, avg_pso, avg_buf_allocs, avg_hle, avg_uc_reads,
+                last_active_textures_, last_metal_bufs_, last_audio_bufs_,
+                last_jit_used_mb_, static_cast<unsigned long long>(last_jit_flushes_), last_rss_mb_);
         }
         out_line.assign(buf);
 
@@ -124,6 +142,12 @@ private:
     bool started_ = false;
     uint32_t window_frames_ = 0;
     PerfFrameSample sum_{};
+    uint32_t last_active_textures_ = 0;
+    uint32_t last_metal_bufs_ = 0;
+    uint32_t last_audio_bufs_ = 0;
+    double last_jit_used_mb_ = 0.0;
+    uint64_t last_jit_flushes_ = 0;
+    double last_rss_mb_ = 0.0;
     std::chrono::steady_clock::time_point window_start_{};
 };
 

@@ -12,6 +12,46 @@
 
 namespace aetherwin::hle {
 
+D3DTextureImpl::~D3DTextureImpl() {
+    auto alive = emu_alive.lock();
+    if (!alive || !*alive || !owner_emu) {
+        return;
+    }
+    if (backend_handle != 0) {
+        if (auto* rb = owner_emu->RenderBackend()) {
+            rb->DestroyTexture(backend_handle);
+        }
+        backend_handle = 0;
+        owner_emu->DecrementActiveTextures();
+    }
+    if (guest_lock_buf != 0) {
+        owner_emu->Memory().FreeHeap(guest_lock_buf);
+        guest_lock_buf = 0;
+    }
+}
+
+D3DBufferImpl::~D3DBufferImpl() {
+    auto alive = emu_alive.lock();
+    if (!alive || !*alive || !owner_emu) {
+        return;
+    }
+    if (guest_buf != 0) {
+        owner_emu->Memory().FreeHeap(guest_buf);
+        guest_buf = 0;
+    }
+}
+
+D3DSurfaceImpl::~D3DSurfaceImpl() {
+    auto alive = emu_alive.lock();
+    if (!alive || !*alive || !owner_emu) {
+        return;
+    }
+    if (guest_lock_buf != 0) {
+        owner_emu->Memory().FreeHeap(guest_lock_buf);
+        guest_lock_buf = 0;
+    }
+}
+
 namespace {
 
 std::array<float, 16> IdentityMatrix() {

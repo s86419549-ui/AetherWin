@@ -99,12 +99,16 @@ struct D3DTextureImpl {
     uint64_t owner_device_com = 0;
     uint64_t com_handle = 0;
     TextureHandle backend_handle = 0;
+    Emulator* owner_emu = nullptr;
+    std::weak_ptr<bool> emu_alive;
     bool locked = false;
     bool last_lock_readonly = false;
     uint32_t lock_rect_count = 0;
     uint32_t unlock_rect_count = 0;
     uint32_t copy_write_count = 0;
     std::vector<uint8_t> rgba_cache;
+
+    ~D3DTextureImpl();
 };
 
 struct D3DBufferImpl {
@@ -112,6 +116,10 @@ struct D3DBufferImpl {
     uint32_t fvf = 0;
     uint32_t format = 101;  // D3DFMT_INDEX16
     uint64_t guest_buf = 0;
+    Emulator* owner_emu = nullptr;
+    std::weak_ptr<bool> emu_alive;
+
+    ~D3DBufferImpl();
 };
 
 class D3DDeviceState;
@@ -128,9 +136,15 @@ struct D3DSurfaceImpl {
     uint64_t guest_lock_buf = 0;
     bool is_backbuffer = false;
     bool is_render_target = false;
+    bool last_lock_readonly = false;
     uint64_t owner_device_com = 0;
+    Emulator* owner_emu = nullptr;
+    std::weak_ptr<bool> emu_alive;
+    std::vector<uint8_t> rgba_cache;
     std::shared_ptr<D3DTextureImpl> parent_tex;
     std::weak_ptr<D3DDeviceState> owner_device;
+
+    ~D3DSurfaceImpl();
 };
 
 struct StreamSourceBinding {

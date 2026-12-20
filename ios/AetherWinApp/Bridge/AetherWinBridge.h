@@ -24,6 +24,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sendVirtualGamepadLeftStickX:(float)x y:(float)y;
 - (void)releaseAllInputs;
 - (void)requestD3DFrameDump;
+- (NSArray<NSString *> *)recentLogLines;
 
 + (BOOL)isJITEnabled;
 + (BOOL)isJITPoolPrepared;

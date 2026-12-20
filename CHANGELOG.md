@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.7] - 2026-12-21
+
+### Fixed
+- **東方星蓮船 (`th12.exe`) 起動直後クラッシュ修正 & 不足 41 IAT 完全実装**:
+  - `d3dx9_40.dll!D3DXMatrixLookAtLH`（4引数 / 16B）・`D3DXMatrixPerspectiveFovLH`（5引数 / 20B）・`user32.dll!DialogBoxParamA`（5引数 / 20B）等の未実装スタブによる `ESP` スタック破壊→`FETCH_UNMAPPED addr=0x1` を根本解消。
+  - `HleDispatcher::NormalizeDllName` で `d3dx9_*` を `"d3dx9.dll"` へ共通ルーティングし、全 17 関数（行列/ベクトル演算 12 関数：`D3DXVec3ProjectArray` 9引数/36B含む、テクスチャ/サーフェス 5 関数：`D3DXCreateTextureFromFileInMemoryEx` 15引数/60B含む）を実装。
+  - 外部依存ゼロの純 C++20 インメモリ画像デコーダ（`core/src/image_decoder.cpp`：PNG [RFC1950/1951 inflate + 全5フィルタ + Adam7], BMP [1/4/8/16/24/32bit BI_RGB/BI_BITFIELDS], baseline JPEG [SOF0/SOF1 8×8 IDCT], TGA [非圧縮/RLE], `ApplyColorKeyAndBlitRgba`）を追加。
+  - `user32.dll` 不足 7 関数（`DialogBoxParamA/W`, `EndDialog`, `GetDlgItem`, `IsDlgButtonChecked`, `FindWindowA/W`, `SetForegroundWindow`, `DrawTextA/W`）および `kernel32.dll` 不足 17 関数（`GetUserDefaultLCID`, `SetConsoleCtrlHandler`, `CreateProcessA`, `GetExitCodeProcess`, PE `.rsrc` 走査による `FindResourceA/W`〜`SizeofResource`, `FormatMessageA`, `IsValidCodePage`, `FatalAppExitA`, `EnumSystemLocalesA`, `IsValidLocale`, `GetLocaleInfoW`, `WriteConsoleA/W`）を実装。
+  - `d3d9.cpp` の不足スロット（`Reset` リサイズ、`GetBackBuffer` 詳細設定、`CreateRenderTarget`(28)、`UpdateTexture`(31)、`StretchRect`(34)、`CreateOffscreenPlainSurface`(36)、`SetRenderTarget`(37)、`GetRenderTarget`(38)、`GetTexture`(64)、`GetTextureStageState`(68)、`GetSamplerState`(70)）および `LockRect`/`UnlockRect`（standalone/backbuffer/`pRect`/`D3DLOCK_READONLY`/直接ポインタ/`rgba_cache`）を実装・修正。
+- **ゲーム進行に伴う FPS 経時低下の根本修正**:
+  - **ログ・SwiftUI 再描画・I/O 負荷排除**: `AetherWinBridge.mm` の毎ログ `dispatch_async(dispatch_get_main_queue())` および定期ログ（`[PERF]`/`[AUDIO]`/`[D3D]`）の `fsync()` を撤廃し、固定 200 行リングバッファ＋`recentLogLines` を `GameScreenView` で `showLogs == true` 時のみポーリング化。`user32.cpp` の `msg_queue` 上限を 256 件、`user32.cpp` / `IOSInputBackend.mm` の `[INPUT][TRACE]` をセッションあたり 32 件に制限。
+  - **D3D8/D3D9 → Metal / ヒープ / COM / DirectSound8 リーク解消**: `D3DTextureImpl` / `D3DBufferImpl` / `D3DSurfaceImpl` に `Emulator::LifetimeToken()` ガード付き RAII デストラクタを導入し、`Release()` 時に `DestroyTexture`・`FreeHeap`・`DecrementActiveTextures` を確実に実行。`MemoryManager` を best-fit コアレッシング free-list ヒープ（1 MiB 単位拡張）＋ `FreeCom` スロット再利用へ刷新し、`ComObjectStore::Release()` で COM スロットを回収。`dsound.cpp` の `SharedPcmBuffer` RAII `FreeHeap` および `IDirectSoundBuffer::Release` 時の `st->buffers` からの削除を実装し、死んだボイス走査の単調増加を解消。終了済み `GuestThread` のスタック・コンテキスト解放と `worker_snapshot_` 再利用を追加。
+  - **Obj-C 一時オブジェクト蓄積防止**: `MetalRenderBackend::RenderToMTKView:` および `AetherWinRunner` の `_emuThread` 毎フレームに `@autoreleasepool` を追加。
+
+### Added
+- **Unicorn JIT / メモリ経時監視カウンタ**:
+  - `scripts/patch_unicorn_ios_jit.py` に `uc_ios_get_jit_stats(used_bytes, total_bytes, flush_count)` を冪等追加し、`AetherWinBridge.mm` から `task_vm_info` の `phys_footprint` とともに `Emulator::SetRuntimeStatsCallback` へ接続。`[PERF]` 行に `activeTex`, `metalBufs`, `audioBufs`, `jitUsedMB`, `jitFlushes`, `rssMB` を追加。
+- **テスト追加**:
+  - `tests/fixtures/th12_perf_test.c` および `aetherwin_th12_perf` スイートを追加（PNG/BMP デコード単体、free-list ヒープ結合・`FreeCom` 再利用、全 41 IAT 実装確認、PNG ColorKey 検証、125 フレーム D3D9 テクスチャ/VB/DirectSound/Heap 生成・解放ループ後のリーク不在＆拡張 `[PERF]` 出力を検証、`ctest` **13/13 PASS**）。
+
 ## [v0.4.6] - 2026-12-15
 
 ### Changed / Performance

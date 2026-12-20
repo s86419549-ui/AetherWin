@@ -195,7 +195,11 @@ void IOSInputBackend::SetLogCallback(std::function<void(const std::string&)> cb)
 }
 
 void IOSInputBackend::EmitTrace(const std::function<void(const std::string&)>& cb, const std::string& msg) const {
-    if (cb) cb(msg);
+    if (!cb) return;
+    constexpr uint32_t kMaxInputTracePerSession = 32;
+    if (trace_log_count_.fetch_add(1, std::memory_order_relaxed) < kMaxInputTracePerSession) {
+        cb(msg);
+    }
 }
 
 void IOSInputBackend::ReleaseAll() {
