@@ -31,16 +31,27 @@ public:
 
     void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) override;
     void SubmitClear(const D3DClearCommand& cmd) override;
+    void SubmitSetRenderTarget(const D3DSetRenderTargetCommand& cmd) override;
+    void SubmitStretchRect(const D3DStretchRectCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void SubmitDrawCommand(D3DDrawCommand&& cmd) override;
     void EndFrameAndPresent() override;
     RenderFrameStats GetLastFrameStats() const override;
 
 private:
+    enum class OpKind : uint8_t {
+        Draw = 0,
+        Clear = 1,
+        SetRenderTarget = 2,
+        StretchRect = 3,
+    };
+
     struct MetalRenderOp {
-        bool is_clear = false;
+        OpKind kind = OpKind::Draw;
         D3DDrawCommand draw{};
         D3DClearCommand clear{};
+        D3DSetRenderTargetCommand set_rt{};
+        D3DStretchRectCommand stretch_rect{};
     };
 
     struct FrameOps {
@@ -63,6 +74,9 @@ private:
                                                    MTLPixelFormat depth_fmt);
     id<MTLDepthStencilState> GetOrCreateDepthStencilState(bool z_enable, bool z_write_enable, uint32_t z_func);
     id<MTLSamplerState> GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v);
+    id<MTLTexture> GetOrCreateDepthTexture(uint32_t width, uint32_t height, bool& out_created);
+    id<MTLTexture> EnsureOffscreenBackbuffer(uint32_t width, uint32_t height, MTLPixelFormat fmt);
+    id<MTLTexture> EnsureStretchScratch(uint32_t width, uint32_t height, MTLPixelFormat fmt);
 
     id<MTLDevice> device_ = nil;
     id<MTLCommandQueue> command_queue_ = nil;
@@ -87,6 +101,9 @@ private:
     uint64_t render_textures_version_ = 0;
     std::unordered_map<TextureHandle, id<MTLTexture>> render_tex_snapshot_;
     id<MTLTexture> gdi_fb_texture_ = nil;
+    id<MTLTexture> offscreen_backbuffer_tex_ = nil;
+    id<MTLTexture> stretch_scratch_tex_ = nil;
+    std::unordered_map<uint64_t, id<MTLTexture>> depth_tex_cache_;
     bool has_gdi_fb_ = false;
 
     std::shared_ptr<FrameOps> pending_frame_;

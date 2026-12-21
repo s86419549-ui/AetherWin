@@ -46,6 +46,13 @@ D3DSurfaceImpl::~D3DSurfaceImpl() {
     if (!alive || !*alive || !owner_emu) {
         return;
     }
+    if (backend_handle != 0 && !parent_tex) {
+        if (auto* rb = owner_emu->RenderBackend()) {
+            rb->DestroyTexture(backend_handle);
+        }
+        backend_handle = 0;
+        owner_emu->DecrementActiveTextures();
+    }
     if (guest_lock_buf != 0) {
         owner_emu->Memory().FreeHeap(guest_lock_buf);
         guest_lock_buf = 0;
@@ -266,6 +273,8 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
     : emu_(emu),
       bb_w_(std::max<uint32_t>(1, width)),
       bb_h_(std::max<uint32_t>(1, height)),
+      active_rt_w_(std::max<uint32_t>(1, width)),
+      active_rt_h_(std::max<uint32_t>(1, height)),
       vp_w_(std::max<uint32_t>(1, width)),
       vp_h_(std::max<uint32_t>(1, height)) {
     emu_.SetD3DDeviceActive(true);
@@ -318,6 +327,10 @@ D3DDeviceState::D3DDeviceState(Emulator& emu, uint32_t width, uint32_t height)
 void D3DDeviceState::ResizeBackbuffer(uint32_t w, uint32_t h) {
     bb_w_ = std::max<uint32_t>(1, w);
     bb_h_ = std::max<uint32_t>(1, h);
+    if (active_rt_handle_ == 0) {
+        active_rt_w_ = bb_w_;
+        active_rt_h_ = bb_h_;
+    }
     bb_rgba_.assign(static_cast<size_t>(bb_w_) * bb_h_ * 4, 0);
     if (auto* rb = emu_.RenderBackend()) {
         if (bb_tex_handle_ != 0) {
@@ -594,14 +607,128 @@ void D3DDeviceState::DumpDrawCall(const char* api_name, uint32_t prim_type, uint
     }
 }
 
-void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
-    if (!bb_dirty_ || bb_tex_handle_ == 0) return;
-    auto* rb = emu_.RenderBackend();
-    if (!rb) return;
-    if (!frame_begun_) {
+void D3DDeviceState::EnsureFrameBegun() {
+    if (frame_begun_) return;
+    if (auto* rb = emu_.RenderBackend()) {
         rb->BeginFrame(1, 0xFF000000U, 1.0f);
         frame_begun_ = true;
+        if (active_rt_handle_ != 0) {
+            rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{active_rt_handle_, active_rt_w_, active_rt_h_});
+            rt_ops_this_frame_ = true;
+        }
     }
+}
+
+void D3DDeviceState::SetRenderTarget(std::shared_ptr<D3DSurfaceImpl> surf) {
+    ScopedD3DTimer d3d_timer(emu_);
+    TextureHandle new_handle = 0;
+    uint32_t new_w = bb_w_;
+    uint32_t new_h = bb_h_;
+    if (surf && !surf->is_backbuffer) {
+        if (surf->parent_tex && surf->parent_tex->backend_handle != 0) {
+            new_handle = surf->parent_tex->backend_handle;
+            new_w = std::max<uint32_t>(1, surf->parent_tex->width);
+            new_h = std::max<uint32_t>(1, surf->parent_tex->height);
+            ++surf->parent_tex->copy_write_count;
+        } else if (surf->backend_handle != 0) {
+            new_handle = surf->backend_handle;
+            new_w = std::max<uint32_t>(1, surf->width);
+            new_h = std::max<uint32_t>(1, surf->height);
+        }
+    }
+    active_rt_surface_ = std::move(surf);
+    active_rt_handle_ = new_handle;
+    active_rt_w_ = new_w;
+    active_rt_h_ = new_h;
+    vp_x_ = 0;
+    vp_y_ = 0;
+    vp_w_ = new_w;
+    vp_h_ = new_h;
+    vp_min_z_ = 0.0f;
+    vp_max_z_ = 1.0f;
+    rt_ops_this_frame_ = true;
+
+    if (IsDumpRecordingOrBuffering()) {
+        EmitFrameDumpLine("SetRenderTarget(handle=" + std::to_string(new_handle) +
+                          ", " + std::to_string(new_w) + "x" + std::to_string(new_h) + ")");
+    }
+    if (auto* rb = emu_.RenderBackend()) {
+        if (!frame_begun_) {
+            rb->BeginFrame(1, 0xFF000000U, 1.0f);
+            frame_begun_ = true;
+        }
+        rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{new_handle, new_w, new_h});
+    }
+}
+
+bool D3DDeviceState::StretchRect(const std::shared_ptr<D3DSurfaceImpl>& src, const D3DRect* pSrcRect,
+                                 const std::shared_ptr<D3DSurfaceImpl>& dst, const D3DRect* pDstRect) {
+    ScopedD3DTimer d3d_timer(emu_);
+    if (!src || !dst) return false;
+
+    auto resolve_gpu_handle = [](const std::shared_ptr<D3DSurfaceImpl>& s, bool& is_bb) -> TextureHandle {
+        is_bb = s->is_backbuffer;
+        if (is_bb) return 0;
+        if (s->parent_tex && s->parent_tex->backend_handle != 0) return s->parent_tex->backend_handle;
+        if (s->backend_handle != 0) return s->backend_handle;
+        return 0;
+    };
+
+    bool src_is_bb = false;
+    bool dst_is_bb = false;
+    TextureHandle src_h = resolve_gpu_handle(src, src_is_bb);
+    TextureHandle dst_h = resolve_gpu_handle(dst, dst_is_bb);
+    if ((!src_is_bb && src_h == 0) || (!dst_is_bb && dst_h == 0)) {
+        return false;  // Caller falls back to CPU CopySurfaceRgba
+    }
+
+    D3DStretchRectCommand cmd;
+    cmd.src = src_h;
+    cmd.src_width = src_is_bb ? bb_w_ : std::max<uint32_t>(1, src->width);
+    cmd.src_height = src_is_bb ? bb_h_ : std::max<uint32_t>(1, src->height);
+    cmd.src_x1 = pSrcRect ? pSrcRect->x1 : 0;
+    cmd.src_y1 = pSrcRect ? pSrcRect->y1 : 0;
+    cmd.src_x2 = pSrcRect ? pSrcRect->x2 : static_cast<int32_t>(cmd.src_width);
+    cmd.src_y2 = pSrcRect ? pSrcRect->y2 : static_cast<int32_t>(cmd.src_height);
+
+    cmd.dst = dst_h;
+    cmd.dst_width = dst_is_bb ? bb_w_ : std::max<uint32_t>(1, dst->width);
+    cmd.dst_height = dst_is_bb ? bb_h_ : std::max<uint32_t>(1, dst->height);
+    cmd.dst_x1 = pDstRect ? pDstRect->x1 : 0;
+    cmd.dst_y1 = pDstRect ? pDstRect->y1 : 0;
+    cmd.dst_x2 = pDstRect ? pDstRect->x2 : static_cast<int32_t>(cmd.dst_width);
+    cmd.dst_y2 = pDstRect ? pDstRect->y2 : static_cast<int32_t>(cmd.dst_height);
+    cmd.force_opaque_alpha = !FormatHasAlpha(dst->format);
+
+    if (dst->parent_tex) {
+        ++dst->parent_tex->copy_write_count;
+    }
+    rt_ops_this_frame_ = true;
+
+    if (IsDumpRecordingOrBuffering()) {
+        EmitFrameDumpLine("StretchRect(src=" + std::to_string(src_h) +
+                          "(" + std::to_string(cmd.src_x1) + "," + std::to_string(cmd.src_y1) + ")-(" +
+                          std::to_string(cmd.src_x2) + "," + std::to_string(cmd.src_y2) + ")" +
+                          " -> dst=" + std::to_string(dst_h) +
+                          "(" + std::to_string(cmd.dst_x1) + "," + std::to_string(cmd.dst_y1) + ")-(" +
+                          std::to_string(cmd.dst_x2) + "," + std::to_string(cmd.dst_y2) + "))");
+    }
+
+    if (auto* rb = emu_.RenderBackend()) {
+        EnsureFrameBegun();
+        if (src_is_bb) {
+            EmitBackbufferQuadIfNeeded();
+        }
+        rb->SubmitStretchRect(cmd);
+    }
+    return true;
+}
+
+void D3DDeviceState::EmitBackbufferQuadIfNeeded() {
+    if (active_rt_handle_ != 0 || !bb_dirty_ || bb_tex_handle_ == 0) return;
+    auto* rb = emu_.RenderBackend();
+    if (!rb) return;
+    EnsureFrameBegun();
 
     D3DDrawCommand cmd;
     cmd.primitive_type = D3DPrimitiveKind::TriangleList;
@@ -805,10 +932,10 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
         uint32_t h = 0;
     };
 
-    const int64_t clip_x1 = std::clamp<int64_t>(vp_x_, 0, bb_w_);
-    const int64_t clip_y1 = std::clamp<int64_t>(vp_y_, 0, bb_h_);
-    const int64_t clip_x2 = std::clamp<int64_t>(static_cast<int64_t>(vp_x_) + static_cast<int64_t>(vp_w_), 0, bb_w_);
-    const int64_t clip_y2 = std::clamp<int64_t>(static_cast<int64_t>(vp_y_) + static_cast<int64_t>(vp_h_), 0, bb_h_);
+    const int64_t clip_x1 = std::clamp<int64_t>(vp_x_, 0, active_rt_w_);
+    const int64_t clip_y1 = std::clamp<int64_t>(vp_y_, 0, active_rt_h_);
+    const int64_t clip_x2 = std::clamp<int64_t>(static_cast<int64_t>(vp_x_) + static_cast<int64_t>(vp_w_), 0, active_rt_w_);
+    const int64_t clip_y2 = std::clamp<int64_t>(static_cast<int64_t>(vp_y_) + static_cast<int64_t>(vp_h_), 0, active_rt_h_);
 
     std::vector<ClippedRect> eff_rects;
     if (rects.empty()) {
@@ -884,10 +1011,10 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
 
     const bool is_full_bb = (eff_rects.size() == 1 &&
                              eff_rects[0].x == 0 && eff_rects[0].y == 0 &&
-                             eff_rects[0].w == bb_w_ && eff_rects[0].h == bb_h_);
+                             eff_rects[0].w == active_rt_w_ && eff_rects[0].h == active_rt_h_);
 
-    // Start-of-frame full-screen clear: configure the render pass loadAction directly.
-    if (is_full_bb && frame_draw_calls_ == 0) {
+    // Start-of-frame full-screen clear on primary backbuffer: configure the render pass loadAction directly.
+    if (active_rt_handle_ == 0 && !rt_ops_this_frame_ && is_full_bb && frame_draw_calls_ == 0) {
         if ((flags & 1U) != 0) {
             bb_dirty_ = false;
             std::fill(bb_rgba_.begin(), bb_rgba_.end(), 0);
@@ -903,15 +1030,19 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
         return;
     }
 
-    // Sub-viewport, pRects, or mid-frame clear: never discard prior draw calls!
+    // Sub-viewport, pRects, offscreen RT, or mid-frame clear: never discard prior draw calls!
     if (!frame_begun_) {
         if (auto* rb = emu_.RenderBackend()) {
             rb->BeginFrame(3, 0xFF000000U, 1.0f);
             frame_begun_ = true;
+            if (active_rt_handle_ != 0) {
+                rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{active_rt_handle_, active_rt_w_, active_rt_h_});
+                rt_ops_this_frame_ = true;
+            }
         }
     }
 
-    if ((flags & 1U) != 0 && bb_dirty_) {
+    if (active_rt_handle_ == 0 && (flags & 1U) != 0 && bb_dirty_) {
         if (is_full_bb) {
             bb_dirty_ = false;
             std::fill(bb_rgba_.begin(), bb_rgba_.end(), 0);
@@ -953,8 +1084,8 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
             cmd.y = r.y;
             cmd.width = r.w;
             cmd.height = r.h;
-            cmd.backbuffer_width = bb_w_;
-            cmd.backbuffer_height = bb_h_;
+            cmd.backbuffer_width = active_rt_w_;
+            cmd.backbuffer_height = active_rt_h_;
             rb->SubmitClear(cmd);
         }
         emit_clear_dump(("YES(SubmitClear_Quad x" + std::to_string(eff_rects.size()) + ")").c_str());
@@ -972,12 +1103,7 @@ void D3DDeviceState::BeginScene() {
     if (IsDumpRecordingOrBuffering()) {
         EmitFrameDumpLine(std::string("BeginScene(frameBegunBefore=") + (frame_begun_ ? "1" : "0") + ")");
     }
-    if (!frame_begun_) {
-        if (auto* rb = emu_.RenderBackend()) {
-            rb->BeginFrame(1, 0xFF000000U, 1.0f);
-        }
-        frame_begun_ = true;
-    }
+    EnsureFrameBegun();
     EmitBackbufferQuadIfNeeded();
 }
 
@@ -1079,6 +1205,7 @@ void D3DDeviceState::Present() {
             }
         }
         frame_begun_ = false;
+        rt_ops_this_frame_ = false;
         frame_draw_calls_ = 0;
         frame_rhw_draw_calls_ = 0;
         frame_3d_draw_calls_ = 0;
@@ -1326,6 +1453,7 @@ void D3DDeviceState::PopulateCommonDrawState(D3DDrawCommand& cmd) const {
     cmd.texture = (!cmd.has_texcoord || cmd.color_op == 1)
                       ? 0
                       : (bound_textures_[0] ? bound_textures_[0]->backend_handle : 0);
+    cmd.texture_has_alpha = bound_textures_[0] ? FormatHasAlpha(bound_textures_[0]->format) : true;
     cmd.alpha_test_enable = GetRenderState(kD3dRsAlphaTestEnable) != 0;
     cmd.alpha_ref = static_cast<float>(GetRenderState(kD3dRsAlphaRef) & 0xFFU) / 255.0f;
     cmd.alpha_func = GetRenderState(kD3dRsAlphaFunc);
@@ -1350,8 +1478,8 @@ void D3DDeviceState::PopulateCommonDrawState(D3DDrawCommand& cmd) const {
     cmd.viewport_height = vp_h_;
     cmd.viewport_min_z = vp_min_z_;
     cmd.viewport_max_z = vp_max_z_;
-    cmd.backbuffer_width = bb_w_;
-    cmd.backbuffer_height = bb_h_;
+    cmd.backbuffer_width = active_rt_w_;
+    cmd.backbuffer_height = active_rt_h_;
     cmd.mvp = ComputeMvp();
     cmd.mv = ComputeModelView();
     cmd.tex0_matrix = tex_mats_[0];
@@ -1722,6 +1850,21 @@ uint32_t D3DDeviceState::BytesPerPixel(uint32_t d3dfmt) {
             return 3;
         default:
             return 4;
+    }
+}
+
+bool D3DDeviceState::FormatHasAlpha(uint32_t d3dfmt) {
+    switch (d3dfmt) {
+        case kD3dFmtX8R8G8B8:
+        case kD3dFmtX8B8G8R8:
+        case kD3dFmtR5G6B5:
+        case kD3dFmtX1R5G5B5:
+        case kD3dFmtX4R4G4B4:
+        case kD3dFmtR8G8B8:
+        case kD3dFmtL8:
+            return false;
+        default:
+            return true;
     }
 }
 

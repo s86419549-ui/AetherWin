@@ -309,6 +309,83 @@ int main(void) {
     }
 
     if (ds) ComCall0(ds, 2);
+
+    // 5. D3D9 RenderTarget ping-pong + StretchRect + EvictManagedResources + GetRasterStatus
+    {
+        void* tex7 = NULL;
+        void* tex8 = NULL;
+        void* s7 = NULL;
+        void* s8 = NULL;
+        void* bb = NULL;
+        void* cur_rt = NULL;
+        typedef struct { float x, y, z, rhw; DWORD color; float u, v; } RHW_VTX;
+        RHW_VTX quad[4] = {
+            {31.5f,  15.5f,  0.0f, 1.0f, 0xFFFFFFFFU, 0.05f, 0.0333f},
+            {415.5f, 15.5f,  0.0f, 1.0f, 0xFFFFFFFFU, 0.65f, 0.0333f},
+            {31.5f,  463.5f, 0.0f, 1.0f, 0xFFFFFFFFU, 0.05f, 0.9667f},
+            {415.5f, 463.5f, 0.0f, 1.0f, 0xFFFFFFFFU, 0.65f, 0.9667f},
+        };
+        void** dvt = *(void***)dev;
+        // EvictManagedResources (slot 5) & GetRasterStatus (slot 19)
+        DWORD evict_hr = ((DWORD(__stdcall*)(void*))dvt[5])(dev);
+        DWORD rs[2] = {99, 99};
+        DWORD ras_hr = ((DWORD(__stdcall*)(void*, UINT, void*))dvt[19])(dev, 0, rs);
+        if (evict_hr != 0 || ras_hr != 0 || rs[0] != 0 || rs[1] != 0) {
+            EmitStdout("FAIL_D3D9_SLOT5_19\n");
+            ExitProcess(11);
+        }
+        // Create two 640x480 X8R8G8B8 (fmt=22) D3DUSAGE_RENDERTARGET (usage=1) textures
+        ((DWORD(__stdcall*)(void*, UINT, UINT, UINT, DWORD, DWORD, DWORD, void**, void*))dvt[23])(
+            dev, 640, 480, 1, 1, 22, 0, &tex7, NULL);
+        ((DWORD(__stdcall*)(void*, UINT, UINT, UINT, DWORD, DWORD, DWORD, void**, void*))dvt[23])(
+            dev, 640, 480, 1, 1, 22, 0, &tex8, NULL);
+        if (!tex7 || !tex8) {
+            EmitStdout("FAIL_RT_TEX\n");
+            ExitProcess(12);
+        }
+        ComTexGetSurf9(tex7, 0, &s7);
+        ComTexGetSurf9(tex8, 0, &s8);
+        ((DWORD(__stdcall*)(void*, UINT, UINT, DWORD, void**))dvt[18])(dev, 0, 0, 0, &bb);
+
+        // Ping-pong: RT=tex7 -> Clear -> Draw -> verify GetRenderTarget returns s7
+        ((DWORD(__stdcall*)(void*, DWORD, void*))dvt[37])(dev, 0, s7);
+        ((DWORD(__stdcall*)(void*, DWORD, void**))dvt[38])(dev, 0, &cur_rt);
+        if (cur_rt != s7) {
+            EmitStdout("FAIL_GET_RT\n");
+            ExitProcess(13);
+        }
+        ComCall0(cur_rt, 2);
+        ((DWORD(__stdcall*)(void*))dvt[41])(dev);  // BeginScene
+        ((DWORD(__stdcall*)(void*, DWORD, const void*, DWORD, DWORD, float, DWORD))dvt[43])(
+            dev, 0, NULL, 3, 0xFF204060U, 1.0f, 0);
+        ((DWORD(__stdcall*)(void*, DWORD))dvt[89])(dev, 0x144);  // SetFVF
+        ((DWORD(__stdcall*)(void*, DWORD, UINT, const void*, UINT))dvt[83])(dev, 5, 2, quad, sizeof(RHW_VTX));
+
+        // RT=tex8 -> Clear -> draw tex7 onto tex8
+        ((DWORD(__stdcall*)(void*, DWORD, void*))dvt[37])(dev, 0, s8);
+        ((DWORD(__stdcall*)(void*, DWORD, void*))dvt[65])(dev, 0, tex7);  // SetTexture
+        ((DWORD(__stdcall*)(void*, DWORD, UINT, const void*, UINT))dvt[83])(dev, 5, 2, quad, sizeof(RHW_VTX));
+
+        // RT=backbuffer -> StretchRect(bb -> tex7) -> Clear -> draw tex7 (SRC=ONE, DST=ZERO)
+        ((DWORD(__stdcall*)(void*, DWORD, void*))dvt[37])(dev, 0, bb);
+        ((DWORD(__stdcall*)(void*, void*, const RECT*, void*, const RECT*, DWORD))dvt[34])(
+            dev, bb, NULL, s7, NULL, 0);
+        ((DWORD(__stdcall*)(void*, DWORD, const void*, DWORD, DWORD, float, DWORD))dvt[43])(
+            dev, 0, NULL, 3, 0xFF000000U, 1.0f, 0);
+        ((DWORD(__stdcall*)(void*, DWORD, DWORD))dvt[57])(dev, 19, 2);  // SRCBLEND=ONE
+        ((DWORD(__stdcall*)(void*, DWORD, DWORD))dvt[57])(dev, 20, 1);  // DESTBLEND=ZERO
+        ((DWORD(__stdcall*)(void*, DWORD, void*))dvt[65])(dev, 0, tex7);
+        ((DWORD(__stdcall*)(void*, DWORD, UINT, const void*, UINT))dvt[83])(dev, 5, 2, quad, sizeof(RHW_VTX));
+        ((DWORD(__stdcall*)(void*))dvt[42])(dev);  // EndScene
+        ComPresent9(dev);
+
+        if (bb) ComCall0(bb, 2);
+        if (s8) ComCall0(s8, 2);
+        if (s7) ComCall0(s7, 2);
+        ComCall0(tex8, 2);
+        ComCall0(tex7, 2);
+    }
+
     ComCall0(dev, 2);
     ComCall0(d3d9, 2);
 

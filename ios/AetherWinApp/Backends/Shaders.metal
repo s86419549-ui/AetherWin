@@ -208,6 +208,9 @@ fragment float4 fs_textured(VertexOut in [[stage_in]],
                           ? (in.uvq.xy / in.uvq.z)
                           : in.uvq.xy;
     float4 texCol = tex.sample(samp, sampleUv);
+    if (u.tssAlpha.w != 0u) {
+        texCol.a = 1.0;
+    }
     if (u.tssColor.x == 1u) {
         float4 c = in.color;
         if (u.fogParams.w > 0.5 && !eval_alpha_test(c.a, u.extraParams.x, uint(u.extraParams.y + 0.5))) {

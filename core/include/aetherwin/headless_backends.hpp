@@ -33,6 +33,8 @@ public:
 
     void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) override;
     void SubmitClear(const D3DClearCommand& cmd) override;
+    void SubmitSetRenderTarget(const D3DSetRenderTargetCommand& cmd) override;
+    void SubmitStretchRect(const D3DStretchRectCommand& cmd) override;
     void SubmitDrawCommand(const D3DDrawCommand& cmd) override;
     void EndFrameAndPresent() override;
     RenderFrameStats GetLastFrameStats() const override;
@@ -48,6 +50,8 @@ public:
     const std::vector<uint8_t>& LastFramebuffer() const noexcept { return last_framebuffer_; }
     const std::vector<std::vector<uint8_t>>& FramebufferHistory() const noexcept { return fb_history_; }
     const std::vector<D3DClearCommand>& ClearCommands() const noexcept { return clear_commands_; }
+    const std::vector<D3DSetRenderTargetCommand>& SetRenderTargetCommands() const noexcept { return set_rt_commands_; }
+    const std::vector<D3DStretchRectCommand>& StretchRectCommands() const noexcept { return stretch_rect_commands_; }
     const std::vector<D3DDrawCommand>& DrawCommands() const noexcept { return draw_commands_; }
     const std::unordered_map<TextureHandle, HeadlessTexture>& Textures() const noexcept { return textures_; }
 
@@ -67,10 +71,14 @@ private:
     uint32_t frame_clear_ops_ = 0;
     uint32_t frame_draw_ops_ = 0;
     uint32_t frame_vertex_count_ = 0;
+    uint32_t frame_render_pass_count_ = 1;
+    TextureHandle active_rt_ = 0;
     RenderFrameStats last_frame_stats_{};
     std::vector<uint8_t> last_framebuffer_;
     std::vector<std::vector<uint8_t>> fb_history_;
     std::vector<D3DClearCommand> clear_commands_;
+    std::vector<D3DSetRenderTargetCommand> set_rt_commands_;
+    std::vector<D3DStretchRectCommand> stretch_rect_commands_;
     std::vector<D3DDrawCommand> draw_commands_;
     std::unordered_map<TextureHandle, HeadlessTexture> textures_;
 };

@@ -56,6 +56,7 @@ struct D3DDrawCommand {
     uint32_t dst_blend = 6;   // D3DBLEND_INVSRCALPHA
     uint32_t blend_op = 1;    // D3DBLENDOP_ADD
     TextureHandle texture = 0;
+    bool texture_has_alpha = true;
     bool alpha_test_enable = false;
     float alpha_ref = 0.0f;
     uint32_t alpha_func = 8;  // D3DCMP_ALWAYS
@@ -110,6 +111,32 @@ struct D3DDrawCommand {
     bool range_fog_enable = false;
 };
 
+struct D3DSetRenderTargetCommand {
+    TextureHandle target = 0;  // 0 = primary backbuffer
+    uint32_t width = 640;
+    uint32_t height = 480;
+};
+
+struct D3DStretchRectCommand {
+    TextureHandle src = 0;  // 0 = primary backbuffer
+    uint32_t src_width = 640;
+    uint32_t src_height = 480;
+    int32_t src_x1 = 0;
+    int32_t src_y1 = 0;
+    int32_t src_x2 = 640;
+    int32_t src_y2 = 480;
+
+    TextureHandle dst = 0;  // 0 = primary backbuffer
+    uint32_t dst_width = 640;
+    uint32_t dst_height = 480;
+    int32_t dst_x1 = 0;
+    int32_t dst_y1 = 0;
+    int32_t dst_x2 = 640;
+    int32_t dst_y2 = 480;
+
+    bool force_opaque_alpha = false;
+};
+
 struct RenderFrameStats {
     uint32_t render_pass_count = 1;
     uint32_t encoder_count = 1;
@@ -141,6 +168,8 @@ public:
 
     virtual void BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) = 0;
     virtual void SubmitClear(const D3DClearCommand& cmd) = 0;
+    virtual void SubmitSetRenderTarget(const D3DSetRenderTargetCommand& cmd) { (void)cmd; }
+    virtual void SubmitStretchRect(const D3DStretchRectCommand& cmd) { (void)cmd; }
     virtual void SubmitDrawCommand(const D3DDrawCommand& cmd) = 0;
     virtual void SubmitDrawCommand(D3DDrawCommand&& cmd) {
         SubmitDrawCommand(static_cast<const D3DDrawCommand&>(cmd));

@@ -1492,9 +1492,25 @@ void RunSuiteTh12Perf() {
     Check(audio_bufs <= 2,
           "th12_perf released DirectSound buffers pruned (remaining=" + std::to_string(audio_bufs) + ")");
 
+    // Verify D3D9 RenderTarget ping-pong, StretchRect, multi-pass stats, and X8R8G8B8 opaque alpha
+    Check(render.SetRenderTargetCommands().size() >= 3,
+          "th12_perf emitted >= 3 SetRenderTarget commands (got " + std::to_string(render.SetRenderTargetCommands().size()) + ")");
+    Check(render.StretchRectCommands().size() >= 1,
+          "th12_perf emitted >= 1 StretchRect command (got " + std::to_string(render.StretchRectCommands().size()) + ")");
+    Check(render.GetLastFrameStats().render_pass_count >= 3,
+          "th12_perf multi-pass render_pass_count >= 3 (got " + std::to_string(render.GetLastFrameStats().render_pass_count) + ")");
+    const auto& th12_draws = render.DrawCommands();
+    Check(!th12_draws.empty() && th12_draws.back().texture != 0 && !th12_draws.back().texture_has_alpha,
+          "th12_perf final X8R8G8B8 draw propagated texture_has_alpha=false");
+
+    bool found_stub_5_or_19 = false;
     bool found_ext_perf = false;
     size_t input_trace_lines = 0;
     for (const auto& l : logs) {
+        if (l.find("IDirect3DDevice9::Slot_5") != std::string::npos ||
+            l.find("IDirect3DDevice9::Slot_19") != std::string::npos) {
+            found_stub_5_or_19 = true;
+        }
         if (l.find("[INPUT][TRACE]") != std::string::npos) {
             ++input_trace_lines;
         }
@@ -1513,6 +1529,7 @@ void RunSuiteTh12Perf() {
             std::cout << "  " << l << "\n";
         }
     }
+    Check(!found_stub_5_or_19, "th12_perf ZERO [D3D][STUB] logs for Slot_5 / Slot_19");
     Check(found_ext_perf, "th12_perf [PERF] includes maxMs/worker/gSleep/pacing/activeTex/metalBufs/audioBufs/jitUsedMB/jitFlushes/rssMB");
     Check(input_trace_lines == 0, "th12_perf default verbose_input_trace=false emits ZERO [INPUT][TRACE] lines (got " + std::to_string(input_trace_lines) + ")");
 

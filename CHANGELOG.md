@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.9] - 2026-12-21
+
+### Fixed
+- **東方星蓮船 (`th12.exe`) STG 領域（384×448）真っ黒問題の根本修正（D3D9 RenderTarget / StretchRect の GPU ネイティブ実装）**:
+  - **根本原因**: `th12.exe` が 3D 背景・STG 描画を `640×480 X8R8G8B8` のオフスクリーンテクスチャ（`tex=7`, `tex=8`）へ `SetRenderTarget` / `StretchRect` で描画・転送した後、バックバッファを黒クリアして `SRC=ONE, DST=ZERO` で合成する構造に対し、`SetRenderTarget` が no-op、`GetRenderTarget` が常にダミーのバックバッファを返却、`StretchRect` が CPU `bb_rgba_` のみ参照して `copyWrites=0` となり、さらに `MetalRenderBackend` が `MTLTextureUsageRenderTarget` 未付与かつ単一レンダーパス構成だったため未書き込み（黒）テクスチャで上書きされていた。
+  - **D3D9 HLE & コア**: `backends.hpp` に `D3DSetRenderTargetCommand` / `D3DStretchRectCommand` / `texture_has_alpha` と `IRenderBackend::SubmitSetRenderTarget` / `SubmitStretchRect` を追加。`d3d_common.cpp` / `d3d9.cpp` で `SetRenderTarget` (slot 37)、`GetRenderTarget` (slot 38)、`StretchRect` (slot 34)、`CreateRenderTarget` (slot 28 GPU テクスチャ確保)、`UpdateSurface` (slot 30)、`GetRenderTargetData` (slot 32) を実装し、RT 切り替え時のビューポート更新・`copy_write_count` 加算・フレーム跨ぎ RT 保持・`BeginFrame` クリア判定の安全化に対応。
+  - **Metal マルチパス & `X8R8G8B8` アルファ修正**: `MetalRenderBackend` の全生成テクスチャに `MTLTextureUsageRenderTarget` を付与し、`SetRenderTarget` / `StretchRect` を含むフレームのみ遅延マルチパス切り替え（`depth_tex_cache_`、`offscreen_backbuffer_tex_`、`stretch_scratch_tex_` キャッシュ再利用で毎フレーム再確保・CPU リードバックゼロ、`th07.exe` 等の非使用タイトルは従来の高速 1 パス直描きを維持）。`Shaders.metal` の `fs_textured` に `u.tssAlpha.w` による `X8R8G8B8` 等の不透明アルファ（`A=1.0`）強制を追加。
+- **未実装 D3D9 スタブ警告解消**:
+  - `IDirect3DDevice9::EvictManagedResources` (slot 5) および `GetRasterStatus` (slot 19) を最小実装し、累計 366 回出ていたスタブ警告を解消。
+
+### Added
+- **回帰テスト強化**:
+  - `th12_perf_test.c` / `aetherwin_th12_perf` に `640×480 X8R8G8B8` `D3DUSAGE_RENDERTARGET` 2 枚（`tex7` / `tex8`）のピンポン `SetRenderTarget` / `GetRenderTarget`・`StretchRect`（バックバッファ→テクスチャ）・`SRC=ONE, DST=ZERO` 再描画・`render_pass_count >= 3`・`texture_has_alpha == false`・`Slot_5` / `Slot_19` スタブ警告 0 件の検証を追加（`ctest` **13/13 PASS**）。
+
 ## [v0.4.8] - 2026-12-21
 
 ### Fixed

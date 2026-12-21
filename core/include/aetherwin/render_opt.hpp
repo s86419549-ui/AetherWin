@@ -146,6 +146,7 @@ inline bool CanBatchDrawCommands(const D3DDrawCommand& a, const D3DDrawCommand& 
         a.dst_blend != b.dst_blend ||
         a.blend_op != b.blend_op ||
         a.texture != b.texture ||
+        a.texture_has_alpha != b.texture_has_alpha ||
         a.alpha_test_enable != b.alpha_test_enable ||
         a.alpha_ref != b.alpha_ref ||
         a.alpha_func != b.alpha_func ||

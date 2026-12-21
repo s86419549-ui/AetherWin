@@ -121,7 +121,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `d3d8_frame_dump_test_x86.exe`（D3D8 1フレーム完全詳細ダンプ `[D3D][DUMP]` の 3 トリガー `AUTO_FIRST_3D_XYZ` / `AUTO_ACTIVE_TEXTURES_GE_20` / `MANUAL`・`Clear`/`CopyRects`/`UpdateTexture`/`SetRenderTarget`/`SetViewport`/`SetTransform`/4種 Draw・先頭 4 頂点 `clip`/`ndc`・RenderState/TSS0・Metal 統計・`[D3D][STUB]` 重複抑止集約検証）
 - `d3d8_tex_audio_test_x86.exe`（`D3DTS_TEXTURE0` UV 変換行列・`D3DTTFF_*`・`bb_dirty_` バックバッファ制御・`D3DFOG_LINEAR`、および DirectSound8 2分割ラップアラウンド `Lock`/`Unlock`・`IDirectSoundNotify`＋`CreateThread`（`count_hook`/`tb_flush` 非発生）＋`MsgWaitForMultipleObjects` ストリーミング・ステレオリンク型ピークリミッター・`SetVolume`/`SetPan`/`SetFrequency`・ソフトクリップ・`[AUDIO][STATS]` 検証）
 - `perf_opt_test_x86.exe`（`RingBumpAllocator`・連続2D描画バッチング＆状態キャッシュキー・`MemoryManager::TranslateGuestPtr` 直接アクセス・125 フレーム実行での `[PERF]` 統計出力・ゼロアロケーション HLE 履歴ダンプ検証）
-- `th12_perf_test_x86.exe`（`d3dx9_40.dll` 17関数・`user32.dll` 7関数・`kernel32.dll` 17関数の全 41 IAT 実装と `__stdcall` スタック整合、PNG/BMP デコード＆ColorKey 検証、free-list ヒープ結合・`FreeCom` 再利用、125 フレーム D3D9 テクスチャ/VB/DirectSound/Heap 生成・解放リーク検証＆拡張 `[PERF]` 出力）
+- `th12_perf_test_x86.exe`（`d3dx9_40.dll` 17関数・`user32.dll` 7関数・`kernel32.dll` 17関数の全 41 IAT 実装と `__stdcall` スタック整合、D3D9 `SetRenderTarget`/`GetRenderTarget` ピンポン・`StretchRect` マルチパス描画・`X8R8G8B8` 不透明アルファ・`EvictManagedResources`/`GetRasterStatus`、PNG/BMP デコード＆ColorKey 検証、free-list ヒープ結合・`FreeCom` 再利用、125 フレーム D3D9 テクスチャ/VB/DirectSound/Heap 生成・解放リーク検証＆拡張 `[PERF]` 出力）
 
 ### 2. コア & テストランナーのビルド・実行
 

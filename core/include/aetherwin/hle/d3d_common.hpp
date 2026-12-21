@@ -103,6 +103,7 @@ struct D3DTextureImpl {
     std::weak_ptr<bool> emu_alive;
     bool locked = false;
     bool last_lock_readonly = false;
+    bool is_render_target = false;
     uint32_t lock_rect_count = 0;
     uint32_t unlock_rect_count = 0;
     uint32_t copy_write_count = 0;
@@ -138,6 +139,8 @@ struct D3DSurfaceImpl {
     bool is_render_target = false;
     bool last_lock_readonly = false;
     uint64_t owner_device_com = 0;
+    uint64_t com_handle = 0;
+    TextureHandle backend_handle = 0;
     Emulator* owner_emu = nullptr;
     std::weak_ptr<bool> emu_alive;
     std::vector<uint8_t> rgba_cache;
@@ -222,6 +225,12 @@ public:
     void Present();
     void NotifyTextureCreated(uint32_t width, uint32_t height, uint32_t format);
 
+    void SetRenderTarget(std::shared_ptr<D3DSurfaceImpl> surf);
+    std::shared_ptr<D3DSurfaceImpl> GetRenderTarget() const { return active_rt_surface_; }
+    TextureHandle ActiveRenderTargetHandle() const noexcept { return active_rt_handle_; }
+    bool StretchRect(const std::shared_ptr<D3DSurfaceImpl>& src, const D3DRect* pSrcRect,
+                     const std::shared_ptr<D3DSurfaceImpl>& dst, const D3DRect* pDstRect);
+
     void DrawPrimitive(uint32_t prim_type, uint32_t start_vertex, uint32_t prim_count);
     void DrawIndexedPrimitive(uint32_t prim_type, int32_t base_vertex_idx, uint32_t min_idx,
                               uint32_t num_verts, uint32_t start_idx, uint32_t prim_count);
@@ -234,6 +243,7 @@ public:
     static uint32_t ComputeFvfStride(uint32_t fvf);
     static uint32_t BytesPerPixel(uint32_t d3dfmt);
     static bool IsSupportedFormat(uint32_t d3dfmt);
+    static bool FormatHasAlpha(uint32_t d3dfmt);
     static void ConvertTextureToRgba8888(uint32_t d3dfmt, const uint8_t* src, uint32_t pitch,
                                          uint32_t w, uint32_t h, std::vector<uint8_t>& out_rgba);
     static void ConvertRgba8888ToTextureFormat(uint32_t d3dfmt, const uint8_t* rgba, uint32_t w, uint32_t h,
@@ -251,6 +261,7 @@ private:
     std::array<float, 16> ComputeMvp() const;
     bool IsPerspectiveProjection() const;
     void PopulateCommonDrawState(D3DDrawCommand& cmd) const;
+    void EnsureFrameBegun();
     void EmitBackbufferQuadIfNeeded();
     void Trace3DDrawStateIfNeeded(const D3DDrawCommand& cmd, const char* api_name, uint32_t fvf, uint32_t prim_count);
     void ActivateFrameDump(const std::string& reason);
@@ -274,6 +285,11 @@ private:
     std::vector<uint8_t> bb_rgba_;
     TextureHandle bb_tex_handle_ = 0;
     bool bb_dirty_ = false;
+    std::shared_ptr<D3DSurfaceImpl> active_rt_surface_;
+    TextureHandle active_rt_handle_ = 0;
+    uint32_t active_rt_w_ = 640;
+    uint32_t active_rt_h_ = 480;
+    bool rt_ops_this_frame_ = false;
 
     uint32_t vp_x_ = 0;
     uint32_t vp_y_ = 0;
