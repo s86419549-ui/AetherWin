@@ -187,6 +187,7 @@ MetalRenderBackend::~MetalRenderBackend() {
     offscreen_backbuffer_tex_ = nil;
     stretch_scratch_tex_ = nil;
     gdi_fb_texture_ = nil;
+    last_rendered_frame_seq_ = 0;
     delegate_ = nil;
 }
 
@@ -227,6 +228,8 @@ bool MetalRenderBackend::Init(uint32_t width, uint32_t height) {
     std::lock_guard<std::mutex> lock(mu_);
     virtual_width_ = std::max<uint32_t>(1, width);
     virtual_height_ = std::max<uint32_t>(1, height);
+    offscreen_backbuffer_tex_ = nil;
+    last_rendered_frame_seq_ = 0;
     return device_ != nil;
 }
 
@@ -390,6 +393,7 @@ void MetalRenderBackend::EndFrameAndPresent() {
 
     const uint32_t pre_batch_draws = pending_frame_->pre_batch_draws;
     const uint32_t total_verts = pending_frame_->total_verts;
+    pending_frame_->frame_seq = next_frame_seq_++;
     ready_frame_ = std::move(pending_frame_);
     has_gdi_fb_ = false;
 
@@ -456,7 +460,9 @@ id<MTLTexture> MetalRenderBackend::GetOrCreateDepthTexture(uint32_t width, uint3
     return tex;
 }
 
-id<MTLTexture> MetalRenderBackend::EnsureOffscreenBackbuffer(uint32_t width, uint32_t height, MTLPixelFormat fmt) {
+id<MTLTexture> MetalRenderBackend::EnsureOffscreenBackbuffer(
+    uint32_t width, uint32_t height, MTLPixelFormat fmt, bool& out_created) {
+    out_created = false;
     const uint32_t w = std::max<uint32_t>(1, width);
     const uint32_t h = std::max<uint32_t>(1, height);
     if (offscreen_backbuffer_tex_ &&
@@ -471,7 +477,9 @@ id<MTLTexture> MetalRenderBackend::EnsureOffscreenBackbuffer(uint32_t width, uin
                                                                                    height:h
                                                                                 mipmapped:NO];
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    desc.storageMode = MTLStorageModePrivate;
     offscreen_backbuffer_tex_ = [device_ newTextureWithDescriptor:desc];
+    out_created = (offscreen_backbuffer_tex_ != nil);
     return offscreen_backbuffer_tex_;
 }
 
@@ -607,6 +615,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     id<MTLTexture> gdi_tex = nil;
     bool use_gdi = false;
     uint32_t vw = 640, vh = 480;
+    uint64_t prev_rendered_seq = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
         frame = ready_frame_;
@@ -614,6 +623,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
         use_gdi = has_gdi_fb_ && gdi_tex != nil;
         vw = virtual_width_;
         vh = virtual_height_;
+        prev_rendered_seq = last_rendered_frame_seq_;
         if (render_textures_version_ != textures_version_) {
             render_tex_snapshot_ = textures_;
             render_textures_version_ = textures_version_;
@@ -639,14 +649,11 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     }
 
     bool uses_offscreen_ops = false;
-    bool uses_backbuffer_as_src = false;
     if (!use_gdi && frame) {
         for (const auto& op : frame->ops) {
             if (op.kind == OpKind::SetRenderTarget || op.kind == OpKind::StretchRect) {
                 uses_offscreen_ops = true;
-                if (op.kind == OpKind::StretchRect && op.stretch_rect.src == 0) {
-                    uses_backbuffer_as_src = true;
-                }
+                break;
             }
         }
     }
@@ -657,13 +664,19 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     const NSUInteger draw_w_px = std::max<NSUInteger>(1, drawable.texture.width);
     const NSUInteger draw_h_px = std::max<NSUInteger>(1, drawable.texture.height);
 
+    bool bb_created = false;
     id<MTLTexture> offscreen_bb_tex = nil;
-    if (uses_backbuffer_as_src) {
-        offscreen_bb_tex = EnsureOffscreenBackbuffer(vw, vh, view.colorPixelFormat);
-        if (!offscreen_bb_tex) {
-            uses_backbuffer_as_src = false;
-        }
+    if (!use_gdi) {
+        offscreen_bb_tex = EnsureOffscreenBackbuffer(
+            static_cast<uint32_t>(draw_w_px),
+            static_cast<uint32_t>(draw_h_px),
+            view.colorPixelFormat,
+            bb_created);
     }
+    const bool use_persistent_bb = (!use_gdi && offscreen_bb_tex != nil);
+    const bool frame_is_new = (frame != nullptr && frame->frame_seq != prev_rendered_seq);
+    const bool need_render_ops = (frame != nullptr && (bb_created || frame_is_new));
+    uint64_t new_rendered_seq = prev_rendered_seq;
 
     id<MTLRenderCommandEncoder> enc = nil;
     uint32_t pass_count = 0;
@@ -717,11 +730,12 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
         MTLRenderPassDescriptor *pd = nil;
         if (target == 0) {
-            if (uses_backbuffer_as_src && offscreen_bb_tex) {
+            if (use_persistent_bb) {
                 pd = [MTLRenderPassDescriptor renderPassDescriptor];
                 pd.colorAttachments[0].texture = offscreen_bb_tex;
                 pd.colorAttachments[0].clearColor = MTLClearColorMake(cr, cg, cb, ca);
-                pd.colorAttachments[0].loadAction = bb_pass_started ? MTLLoadActionLoad : MTLLoadActionClear;
+                const bool do_clear_color = bb_created || (!bb_pass_started && frame && ((frame->clear_flags & 1U) != 0));
+                pd.colorAttachments[0].loadAction = do_clear_color ? MTLLoadActionClear : MTLLoadActionLoad;
                 pd.colorAttachments[0].storeAction = MTLStoreActionStore;
                 bool d_created = false;
                 id<MTLTexture> dtex = GetOrCreateDepthTexture(
@@ -730,7 +744,8 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 if (dtex) {
                     pd.depthAttachment.texture = dtex;
                     pd.depthAttachment.clearDepth = std::clamp<double>(clear_z, 0.0, 1.0);
-                    pd.depthAttachment.loadAction = (bb_pass_started && !d_created) ? MTLLoadActionLoad : MTLLoadActionClear;
+                    const bool do_clear_depth = d_created || bb_created || (!bb_pass_started && frame && ((frame->clear_flags & 2U) != 0));
+                    pd.depthAttachment.loadAction = do_clear_depth ? MTLLoadActionClear : MTLLoadActionLoad;
                     pd.depthAttachment.storeAction = MTLStoreActionStore;
                 }
                 cur_rt_w = offscreen_bb_tex.width;
@@ -926,10 +941,15 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
                 }
             }
         }
-    } else if (frame) {
-        if (!uses_offscreen_ops) {
+    } else if (frame && need_render_ops) {
+        if (bb_created && uses_offscreen_ops) {
+            if (begin_pass(0)) {
+                end_active_encoder();
+            }
+        } else if (!uses_offscreen_ops && (bb_created || !frame->ops.empty() || ((frame->clear_flags & 3U) != 0))) {
             begin_pass(0);
         }
+        new_rendered_seq = frame->frame_seq;
         for (const auto& op : frame->ops) {
             if (op.kind == OpKind::SetRenderTarget) {
                 desired_rt = op.set_rt.target;
@@ -1230,11 +1250,23 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
     end_active_encoder();
 
-    if (uses_backbuffer_as_src && offscreen_bb_tex) {
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+    if (!use_gdi && bb_created && !bb_pass_started) {
+        if (begin_pass(0)) {
+            end_active_encoder();
+        }
+    } else if (!use_gdi && frame && need_render_ops && ((frame->clear_flags & 3U) != 0) && !bb_pass_started) {
+        if (begin_pass(0)) {
+            end_active_encoder();
+        }
+    }
+
+    if (use_persistent_bb) {
+        id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
+            true, true, false, 2, 1, 1, true, view.colorPixelFormat, drawable_depth_fmt);
+        rpd.colorAttachments[0].loadAction = pso ? MTLLoadActionDontCare : MTLLoadActionClear;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         if (rpd.depthAttachment.texture != nil) {
-            rpd.depthAttachment.loadAction = MTLLoadActionClear;
+            rpd.depthAttachment.loadAction = MTLLoadActionDontCare;
             rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
         }
         enc = [cb_mtl renderCommandEncoderWithDescriptor:rpd];
@@ -1242,8 +1274,6 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
             ++pass_count;
             ++encoder_count;
             reset_encoder_state();
-            id<MTLRenderPipelineState> pso = GetOrCreatePipeline(
-                true, true, false, 2, 1, 1, true, view.colorPixelFormat, drawable_depth_fmt);
             if (pso) {
                 set_vp((MTLViewport){0.0, 0.0, static_cast<double>(draw_w_px), static_cast<double>(draw_h_px), 0.0, 1.0});
                 set_sc((MTLScissorRect){0, 0, draw_w_px, draw_h_px});
@@ -1303,6 +1333,7 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
 
     {
         std::lock_guard<std::mutex> lock(mu_);
+        last_rendered_frame_seq_ = new_rendered_seq;
         last_render_pass_count_ = pass_count;
         last_encoder_count_ = encoder_count;
         last_drawable_width_ = static_cast<uint32_t>(draw_w_px);

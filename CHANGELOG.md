@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.10] - 2026-12-22
+
+### Fixed
+- **東方妖々夢 (`th07.exe`) 静的 HUD 消失問題の根本修正（永続的内部バックバッファの導入）**:
+  - **根本原因**:
+    1. `core/src/hle/d3d_common.cpp` の `EnsureFrameBegun()` / `SetRenderTarget()` が `rb->BeginFrame(1, ...)`（`D3DCLEAR_TARGET`）、非フルスクリーン `Clear()` 経路が `rb->BeginFrame(3, ...)` を渡していたため、`ZBUFFER` のみクリア（`flags=0x2`）したフレームでもカラークリアフラグが立っていた。
+    2. `ios/AetherWinApp/Backends/MetalRenderBackend.mm` が非オフスクリーン操作時に `CAMetalLayer` の一時 `drawable.texture` へ `MTLLoadActionClear` で直接描画していたため、`Present` を跨いで前フレームの静的 HUD（ダーティ矩形更新前提）が毎フレーム破棄され黒く消えていた。
+  - **修正内容**:
+    - `d3d_common.cpp` の `EnsureFrameBegun()` / `SetRenderTarget()` / 非フルスクリーン `Clear()` 経路を `rb->BeginFrame(0, ...)` に変更し、明示的な全画面 `D3DCLEAR_TARGET` クリア時のみカラークリアフラグを立てるよう修正。
+    - `MetalRenderBackend` で全 D3D フレームを永続的な内部カラーバックバッファ（`offscreen_backbuffer_tex_`、`MTLStorageModePrivate`、解像度変更/`Init` 時のみ確保）へ `MTLStoreActionStore` で描画し、`MTLLoadActionClear` は初回作成時または `frame->clear_flags & 1U`（カラーは bit 0、深度は bit 1）が立っている場合のみ実行してそれ以外は `MTLLoadActionLoad` で保持。
+    - `frame_seq`（`next_frame_seq_` / `last_rendered_frame_seq_`）で重複 VSync ティック時の再描画（二重アルファブレンド）を防止し、`Present` 時は `view.currentRenderPassDescriptor`（`MTLLoadActionDontCare`）へフルスクリーンクアッド 1 ドローでブリット表示。GDI フレームは従来どおり直接描画を維持。
+
+### Added
+- **回帰防止テスト追加**:
+  - `HeadlessRenderBackend` に永続カラーバックバッファ（`persistent_color_fb_`）・`BeginClearFlagsHistory()`・`GetPersistentPixel()` を追加。
+  - `tests/fixtures/persistent_bb_test.c` および `aetherwin_persistent_bb` スイートを追加し、フレーム 1 で `Clear(TARGET|ZBUFFER)`＋HUD/プレイ領域描画 → フレーム 2 で `Clear(ZBUFFER)` のみ＋プレイ領域/変化タイルのみ再描画した際に、フレーム 2 後も HUD 領域ピクセルが保持され、変化箇所のみ更新されることを検証（`ctest` **14/14 PASS**）。
+
 ## [v0.4.9] - 2026-12-21
 
 ### Fixed

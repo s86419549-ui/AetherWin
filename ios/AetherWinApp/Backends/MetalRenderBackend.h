@@ -56,6 +56,7 @@ private:
 
     struct FrameOps {
         std::vector<MetalRenderOp> ops;
+        uint64_t frame_seq = 0;
         uint32_t clear_flags = 0;
         uint32_t clear_argb = 0xFF000000U;
         float clear_z = 1.0f;
@@ -75,7 +76,7 @@ private:
     id<MTLDepthStencilState> GetOrCreateDepthStencilState(bool z_enable, bool z_write_enable, uint32_t z_func);
     id<MTLSamplerState> GetOrCreateSampler(uint32_t addr_u, uint32_t addr_v);
     id<MTLTexture> GetOrCreateDepthTexture(uint32_t width, uint32_t height, bool& out_created);
-    id<MTLTexture> EnsureOffscreenBackbuffer(uint32_t width, uint32_t height, MTLPixelFormat fmt);
+    id<MTLTexture> EnsureOffscreenBackbuffer(uint32_t width, uint32_t height, MTLPixelFormat fmt, bool& out_created);
     id<MTLTexture> EnsureStretchScratch(uint32_t width, uint32_t height, MTLPixelFormat fmt);
 
     id<MTLDevice> device_ = nil;
@@ -109,6 +110,8 @@ private:
     std::shared_ptr<FrameOps> pending_frame_;
     std::shared_ptr<FrameOps> ready_frame_;
     std::shared_ptr<FrameOps> recycle_frame_;
+    uint64_t next_frame_seq_ = 1;
+    uint64_t last_rendered_frame_seq_ = 0;
 
     RenderFrameStats last_frame_stats_{};
     uint32_t last_render_pass_count_ = 1;

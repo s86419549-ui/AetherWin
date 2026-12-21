@@ -1565,6 +1565,71 @@ void RunSuiteTh12Perf() {
     }
 }
 
+void RunSuitePersistentBb() {
+    std::cout << "[Suite PersistentBb]\n";
+    const std::string exe_path = std::string(AETHERWIN_FIXTURES_BIN_DIR) + "/persistent_bb_test_x86.exe";
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (lvl == aetherwin::LogLevel::Error) {
+            std::cerr << "  [persistent_bb] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(exe_path, load_err), "persistent_bb LoadExecutable (" + load_err + ")");
+
+    for (int f = 0; f < 50 && !emu.HasExited() && !emu.HasFaulted(); ++f) {
+        emu.RunFrame();
+    }
+    Check(!emu.HasFaulted() && emu.HasExited() && emu.ExitCode() == 0,
+          "persistent_bb ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("PERSISTENT_BB_OK") != std::string::npos,
+          "persistent_bb guest OK (" + console_out + ")");
+
+    const auto& clr_hist = render.BeginClearFlagsHistory();
+    Check(clr_hist.size() >= 2,
+          "persistent_bb recorded >= 2 BeginFrame calls (got " + std::to_string(clr_hist.size()) + ")");
+    if (clr_hist.size() >= 2) {
+        Check((clr_hist[0] & 1U) != 0,
+              "persistent_bb frame 1 BeginFrame has TARGET clear flag (got " + std::to_string(clr_hist[0]) + ")");
+        Check((clr_hist[1] & 1U) == 0,
+              "persistent_bb frame 2 BeginFrame preserves color (no TARGET clear, got " + std::to_string(clr_hist[1]) + ")");
+        Check((clr_hist[1] & 2U) != 0,
+              "persistent_bb frame 2 BeginFrame keeps ZBUFFER clear flag (got " + std::to_string(clr_hist[1]) + ")");
+    }
+
+    uint8_t hud_px[4] = {0, 0, 0, 0};
+    uint8_t play_px[4] = {0, 0, 0, 0};
+    uint8_t dirty_px[4] = {0, 0, 0, 0};
+    Check(render.GetPersistentPixel(450, 60, hud_px), "persistent_bb read HUD pixel (450,60)");
+    Check(render.GetPersistentPixel(100, 100, play_px), "persistent_bb read playfield pixel (100,100)");
+    Check(render.GetPersistentPixel(490, 110, dirty_px), "persistent_bb read dirty tile pixel (490,110)");
+
+    Check(hud_px[0] == 0x20 && hud_px[1] == 0x60 && hud_px[2] == 0xFF && hud_px[3] == 0xFF,
+          "persistent_bb HUD retains blue after Z-only clear frame (got " +
+              std::to_string(hud_px[0]) + "," + std::to_string(hud_px[1]) + "," +
+              std::to_string(hud_px[2]) + "," + std::to_string(hud_px[3]) + ")");
+    Check(play_px[0] == 0xFF && play_px[1] == 0x30 && play_px[2] == 0x30 && play_px[3] == 0xFF,
+          "persistent_bb playfield updated to red (got " +
+              std::to_string(play_px[0]) + "," + std::to_string(play_px[1]) + "," +
+              std::to_string(play_px[2]) + "," + std::to_string(play_px[3]) + ")");
+    Check(dirty_px[0] == 0xFF && dirty_px[1] == 0xFF && dirty_px[2] == 0x00 && dirty_px[3] == 0xFF,
+          "persistent_bb dirty score tile updated to yellow (got " +
+              std::to_string(dirty_px[0]) + "," + std::to_string(dirty_px[1]) + "," +
+              std::to_string(dirty_px[2]) + "," + std::to_string(dirty_px[3]) + ")");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1613,6 +1678,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "th12_perf" || suite == "all") {
         RunSuiteTh12Perf();
+    }
+    if (suite == "persistent_bb" || suite == "all") {
+        RunSuitePersistentBb();
     }
 
     return g_failed ? 1 : 0;

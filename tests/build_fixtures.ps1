@@ -110,4 +110,10 @@ if (Test-Path "$fixturesDir\th12_perf_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\th12_perf_test_x86.exe`" /Fo:`"$OutDir\th12_perf_test_x86.obj`" `"$fixturesDir\th12_perf_test.c`" kernel32.lib user32.lib"
 }
 
+# Persistent backbuffer HUD retention (th07 ZBUFFER-only Clear) test x86 (/MT)
+if (Test-Path "$fixturesDir\persistent_bb_test.c") {
+    Write-Output "Building persistent_bb_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\persistent_bb_test_x86.exe`" /Fo:`"$OutDir\persistent_bb_test_x86.obj`" `"$fixturesDir\persistent_bb_test.c`" kernel32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

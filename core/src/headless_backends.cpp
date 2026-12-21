@@ -9,6 +9,8 @@ bool HeadlessRenderBackend::Init(uint32_t width, uint32_t height) {
     width_ = width;
     height_ = height;
     last_framebuffer_.assign(static_cast<size_t>(width) * height * 4, 0);
+    persistent_color_fb_.assign(static_cast<size_t>(width) * height * 4, 0);
+    begin_clear_flags_history_.clear();
     return true;
 }
 
@@ -53,11 +55,44 @@ void HeadlessRenderBackend::BeginFrame(uint32_t clear_flags, uint32_t clear_argb
     last_begin_clear_flags_ = clear_flags;
     last_begin_clear_argb_ = clear_argb;
     last_begin_clear_z_ = clear_z;
+    begin_clear_flags_history_.push_back(clear_flags);
+    if ((clear_flags & 1U) != 0 && persistent_color_fb_.size() == static_cast<size_t>(width_) * height_ * 4) {
+        const uint8_t cr = static_cast<uint8_t>((clear_argb >> 16) & 0xFFU);
+        const uint8_t cg = static_cast<uint8_t>((clear_argb >> 8) & 0xFFU);
+        const uint8_t cb = static_cast<uint8_t>(clear_argb & 0xFFU);
+        const uint8_t ca = static_cast<uint8_t>((clear_argb >> 24) & 0xFFU);
+        for (size_t i = 0; i < persistent_color_fb_.size(); i += 4) {
+            persistent_color_fb_[i + 0] = cr;
+            persistent_color_fb_[i + 1] = cg;
+            persistent_color_fb_[i + 2] = cb;
+            persistent_color_fb_[i + 3] = ca;
+        }
+    }
 }
 
 void HeadlessRenderBackend::SubmitClear(const D3DClearCommand& cmd) {
     clear_commands_.push_back(cmd);
     ++frame_clear_ops_;
+    if (active_rt_ == 0 && (cmd.flags & 1U) != 0 &&
+        persistent_color_fb_.size() == static_cast<size_t>(width_) * height_ * 4) {
+        const uint8_t cr = static_cast<uint8_t>((cmd.argb >> 16) & 0xFFU);
+        const uint8_t cg = static_cast<uint8_t>((cmd.argb >> 8) & 0xFFU);
+        const uint8_t cb = static_cast<uint8_t>(cmd.argb & 0xFFU);
+        const uint8_t ca = static_cast<uint8_t>((cmd.argb >> 24) & 0xFFU);
+        const uint32_t x0 = std::min(cmd.x, width_);
+        const uint32_t y0 = std::min(cmd.y, height_);
+        const uint32_t x1 = std::min(cmd.x + cmd.width, width_);
+        const uint32_t y1 = std::min(cmd.y + cmd.height, height_);
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const size_t off = (static_cast<size_t>(y) * width_ + x) * 4;
+                persistent_color_fb_[off + 0] = cr;
+                persistent_color_fb_[off + 1] = cg;
+                persistent_color_fb_[off + 2] = cb;
+                persistent_color_fb_[off + 3] = ca;
+            }
+        }
+    }
 }
 
 void HeadlessRenderBackend::SubmitSetRenderTarget(const D3DSetRenderTargetCommand& cmd) {
@@ -74,6 +109,41 @@ void HeadlessRenderBackend::SubmitStretchRect(const D3DStretchRectCommand& cmd) 
 }
 
 void HeadlessRenderBackend::SubmitDrawCommand(const D3DDrawCommand& cmd) {
+    if (active_rt_ == 0 && cmd.is_2d_rhw && cmd.vertices.size() >= 3 &&
+        persistent_color_fb_.size() == static_cast<size_t>(width_) * height_ * 4) {
+        float min_x = cmd.vertices[0].pos[0];
+        float max_x = cmd.vertices[0].pos[0];
+        float min_y = cmd.vertices[0].pos[1];
+        float max_y = cmd.vertices[0].pos[1];
+        for (size_t i = 1; i < cmd.vertices.size(); ++i) {
+            min_x = std::min(min_x, cmd.vertices[i].pos[0]);
+            max_x = std::max(max_x, cmd.vertices[i].pos[0]);
+            min_y = std::min(min_y, cmd.vertices[i].pos[1]);
+            max_y = std::max(max_y, cmd.vertices[i].pos[1]);
+        }
+        const int32_t vp_x0 = static_cast<int32_t>(std::min(cmd.viewport_x, width_));
+        const int32_t vp_y0 = static_cast<int32_t>(std::min(cmd.viewport_y, height_));
+        const int32_t vp_x1 = static_cast<int32_t>(std::min(cmd.viewport_x + cmd.viewport_width, width_));
+        const int32_t vp_y1 = static_cast<int32_t>(std::min(cmd.viewport_y + cmd.viewport_height, height_));
+        const int32_t x0 = std::max(vp_x0, static_cast<int32_t>(min_x));
+        const int32_t y0 = std::max(vp_y0, static_cast<int32_t>(min_y));
+        const int32_t x1 = std::min(vp_x1, static_cast<int32_t>(max_x));
+        const int32_t y1 = std::min(vp_y1, static_cast<int32_t>(max_y));
+        const auto& c = cmd.vertices[0].color;
+        const uint8_t cr = static_cast<uint8_t>(std::clamp(c[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint8_t cg = static_cast<uint8_t>(std::clamp(c[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint8_t cb = static_cast<uint8_t>(std::clamp(c[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint8_t ca = static_cast<uint8_t>(std::clamp(c[3], 0.0f, 1.0f) * 255.0f + 0.5f);
+        for (int32_t y = y0; y < y1; ++y) {
+            for (int32_t x = x0; x < x1; ++x) {
+                const size_t off = (static_cast<size_t>(y) * width_ + static_cast<size_t>(x)) * 4;
+                persistent_color_fb_[off + 0] = cr;
+                persistent_color_fb_[off + 1] = cg;
+                persistent_color_fb_[off + 2] = cb;
+                persistent_color_fb_[off + 3] = ca;
+            }
+        }
+    }
     draw_commands_.push_back(cmd);
     ++frame_draw_ops_;
     frame_vertex_count_ += static_cast<uint32_t>(cmd.vertices.size());
@@ -127,6 +197,18 @@ bool HeadlessRenderBackend::GetHistoryFramebufferPixel(size_t frame_index, uint3
     return true;
 }
 
+bool HeadlessRenderBackend::GetPersistentPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const {
+    if (x >= width_ || y >= height_) {
+        return false;
+    }
+    size_t idx = (static_cast<size_t>(y) * width_ + x) * 4;
+    if (idx + 4 > persistent_color_fb_.size()) {
+        return false;
+    }
+    std::memcpy(out_rgba, persistent_color_fb_.data() + idx, 4);
+    return true;
+}
+
 void HeadlessRenderBackend::ResetStats() {
     fb_present_count_ = 0;
     present_count_ = 0;
@@ -139,6 +221,8 @@ void HeadlessRenderBackend::ResetStats() {
     frame_render_pass_count_ = 1;
     active_rt_ = 0;
     last_frame_stats_ = RenderFrameStats{};
+    persistent_color_fb_.assign(static_cast<size_t>(width_) * height_ * 4, 0);
+    begin_clear_flags_history_.clear();
     fb_history_.clear();
     clear_commands_.clear();
     set_rt_commands_.clear();

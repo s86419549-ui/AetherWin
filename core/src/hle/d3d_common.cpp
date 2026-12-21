@@ -610,7 +610,7 @@ void D3DDeviceState::DumpDrawCall(const char* api_name, uint32_t prim_type, uint
 void D3DDeviceState::EnsureFrameBegun() {
     if (frame_begun_) return;
     if (auto* rb = emu_.RenderBackend()) {
-        rb->BeginFrame(1, 0xFF000000U, 1.0f);
+        rb->BeginFrame(0, 0xFF000000U, 1.0f);
         frame_begun_ = true;
         if (active_rt_handle_ != 0) {
             rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{active_rt_handle_, active_rt_w_, active_rt_h_});
@@ -654,7 +654,7 @@ void D3DDeviceState::SetRenderTarget(std::shared_ptr<D3DSurfaceImpl> surf) {
     }
     if (auto* rb = emu_.RenderBackend()) {
         if (!frame_begun_) {
-            rb->BeginFrame(1, 0xFF000000U, 1.0f);
+            rb->BeginFrame(0, 0xFF000000U, 1.0f);
             frame_begun_ = true;
         }
         rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{new_handle, new_w, new_h});
@@ -1033,7 +1033,7 @@ void D3DDeviceState::Clear(uint32_t flags, uint32_t argb, float z, const std::ve
     // Sub-viewport, pRects, offscreen RT, or mid-frame clear: never discard prior draw calls!
     if (!frame_begun_) {
         if (auto* rb = emu_.RenderBackend()) {
-            rb->BeginFrame(3, 0xFF000000U, 1.0f);
+            rb->BeginFrame(0, 0xFF000000U, 1.0f);
             frame_begun_ = true;
             if (active_rt_handle_ != 0) {
                 rb->SubmitSetRenderTarget(D3DSetRenderTargetCommand{active_rt_handle_, active_rt_w_, active_rt_h_});

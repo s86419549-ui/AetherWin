@@ -54,9 +54,11 @@ public:
     const std::vector<D3DStretchRectCommand>& StretchRectCommands() const noexcept { return stretch_rect_commands_; }
     const std::vector<D3DDrawCommand>& DrawCommands() const noexcept { return draw_commands_; }
     const std::unordered_map<TextureHandle, HeadlessTexture>& Textures() const noexcept { return textures_; }
+    const std::vector<uint32_t>& BeginClearFlagsHistory() const noexcept { return begin_clear_flags_history_; }
 
     bool GetFramebufferPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
     bool GetHistoryFramebufferPixel(size_t frame_index, uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
+    bool GetPersistentPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
     void ResetStats();
 
 private:
@@ -75,6 +77,8 @@ private:
     TextureHandle active_rt_ = 0;
     RenderFrameStats last_frame_stats_{};
     std::vector<uint8_t> last_framebuffer_;
+    std::vector<uint8_t> persistent_color_fb_;
+    std::vector<uint32_t> begin_clear_flags_history_;
     std::vector<std::vector<uint8_t>> fb_history_;
     std::vector<D3DClearCommand> clear_commands_;
     std::vector<D3DSetRenderTargetCommand> set_rt_commands_;
