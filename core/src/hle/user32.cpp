@@ -127,7 +127,7 @@ void PollInputIntoQueue(Emulator& emu, User32State& st) {
             bool cur_down = (cur_dik[d] & 0x80) != 0;
             if (prev_down != cur_down) {
                 uint8_t vk = DikToVk(static_cast<uint8_t>(d));
-                if (st.input_trace_count < kMaxInputTraceLogs) {
+                if (emu.IsVerboseInputTrace() && st.input_trace_count < kMaxInputTraceLogs) {
                     ++st.input_trace_count;
                     char kb[96];
                     std::snprintf(kb, sizeof(kb), "[INPUT][TRACE] Keyboard key=0x%02X(VK=0x%02X) %s",

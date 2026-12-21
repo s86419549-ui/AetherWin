@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.8] - 2026-12-21
+
+### Fixed
+- **JIT キャッシュの異常な頻繁フラッシュ修正（`jitFlushes=706` → 0）**:
+  - **根本原因**: `Emulator::RunWorkerSlice` が `cpu_.RunUntil(ip, sentinel, 200000)`（`count > 0`）を呼ぶ一方、メインスレッドは `count == 0` で実行していたため、Unicorn（`uc.c`）が BGM ワーカースレッド復帰のたびに `UC_HOOK_CODE`（`count_hook`）を装着し、直後のメインスレッド復帰時に `uc->tb_flush(uc)` で 32MB JIT キャッシュを毎秒約 4 回全破棄していた。
+  - **修正**: `RunWorkerSlice` から `max_insns > 0` を撤廃し、`count=0`＋HLE ステップ上限（256）＆壁時間バジェット（4ms）による協調イールドへ変更。`CpuEngine::CountHookRunCount()` で回帰を防止（ローカル検証で `aetherwin_d3d8_tex_audio` が `0.76s → 0.12s` に高速化）。
+- **`frameMs` の未計測区間（7〜10ms/frame）特定・解消 & iOS スレッドペーシング改善**:
+  - `[PERF]` の計測粒度をナノ秒化（`frame_d3d_ns_`, `frame_worker_ns_`, `frame_guest_sleep_ns_`）し、`frameMs` の全内訳（`cpuEmu`, `d3d`, `worker`, `gSleep`, `pacing`）とピークフレーム時間 `maxMs` を追加して合計が `frameMs` と一致するよう修正。`MetalRenderBackend` の `metalEncode` もナノ秒丸めに統一。
+  - `AetherWinBridge.mm` の `_emuThread` に `QOS_CLASS_USER_INTERACTIVE` を設定し、`std::this_thread::sleep_until` を Darwin `mach_wait_until()` へ置換（遅延追従リセットも `16667us` 上限へ短縮）。`kernel32.cpp` の D3D 実行時 `Sleep(1)` を `500us → 250us` へ短縮。
+- **DirectSound ミキサーのクリッピング根絶（`clips=28152` → 0 付近）**:
+  - `core/src/hle/dsound.cpp` の `MixActiveBuffersFloat` にステレオリンク型ピークリミッター（`ApplyStereoPeakLimiter`、即時アタック / 120ms リリース / シーリング `0.82f`）とベースヘッドルーム `0.60f` を導入。BGM＋複数 SE 同時発音時も音量を不自然に下げすぎずソフトクリップ閾値（`0.85f`）手前に収め、`underruns=0` を維持。
+- **`[INPUT][TRACE]` 毎フレーム出力抑制 & Z キー（`0x2C`）トグル修正**:
+  - `InputProfile.presetDefault(.touhouStg)` のデフォルト `turboButtons: ["DIK_Z"]` が `IOSInputBackend` で毎フレーム ON/OFF 反転していた不具合を修正し、デフォルトを `[]` に変更＋既存プロファイル（スキーマ v1）の自動マイグレーションを実装。併せてターボ自体をポーリング回数基準から時間基準（約 15Hz: 33ms ON/OFF）へ修正。
+  - `EmulatorConfig::verbose_input_trace`（デフォルト `false`）および `IOSInputBackend::verbose_trace_`（デフォルト `false`）を導入し、通常実行時の `[INPUT][TRACE]` 出力を完全停止。
+
+### Added
+- **回帰テスト強化**:
+  - `aetherwin_d3d8_tex_audio` に `CountHookRunCount() == 0` アサーションを追加。
+  - `aetherwin_th12_perf` に 7 ボイスフルスケール正弦波ミックスに対する `ApplyStereoPeakLimiter` の `clips == 0`・`RMS > 0.25` テスト、デフォルト `verbose_input_trace=false` 時の `[INPUT][TRACE]` 0 件確認、拡張 `[PERF]`（`maxMs`/`worker`/`gSleep`/`pacing`）検証を追加。
+
 ## [v0.4.7] - 2026-12-21
 
 ### Fixed

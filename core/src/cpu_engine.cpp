@@ -296,6 +296,9 @@ RunStopReason CpuEngine::RunUntil(uint64_t start_ip, uint64_t until_ip, size_t m
     pending_stub_id_.reset();
     faulted_ = false;
     stop_requested_ = false;
+    if (max_insns > 0) {
+        ++count_hook_runs_;
+    }
 
     uc_err err = uc_emu_start(uc_, start_ip, until_ip, 0, max_insns);
     if (pending_stub_id_.has_value()) {

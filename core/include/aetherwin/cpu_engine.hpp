@@ -84,6 +84,7 @@ public:
         hle_call_count_ = 0;
         return v;
     }
+    uint64_t CountHookRunCount() const noexcept { return count_hook_runs_; }
     std::string BuildStateDump(const std::string& header, uint64_t fault_addr = 0, int access_size = 0) const;
     std::string BuildCrashReport(const std::string& reason, uint64_t fault_addr = 0, int access_size = 0) const;
 
@@ -127,6 +128,7 @@ private:
     size_t recent_hle_head_ = 0;
     size_t recent_hle_count_ = 0;
     uint64_t hle_call_count_ = 0;
+    uint64_t count_hook_runs_ = 0;
 
     std::vector<size_t> hook_handles_;
 };

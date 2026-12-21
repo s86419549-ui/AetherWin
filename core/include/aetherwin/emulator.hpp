@@ -31,6 +31,7 @@ struct EmulatorConfig {
     uint64_t virtual_ticks_ms = 0;
     std::string command_line;
     std::string jit_status;
+    bool verbose_input_trace = false;
 };
 
 struct RuntimeStats {
@@ -154,7 +155,10 @@ public:
 
     const std::string& CommandLineUtf8() const noexcept { return config_.command_line; }
     bool IsDeterministicClock() const noexcept { return config_.deterministic_clock; }
-    void AddD3DTimeUs(uint64_t us) noexcept { frame_d3d_us_ += us; }
+    bool IsVerboseInputTrace() const noexcept { return config_.verbose_input_trace; }
+    void AddD3DTimeNs(uint64_t ns) noexcept { frame_d3d_ns_ += ns; }
+    void AddWorkerTimeNs(uint64_t ns) noexcept { frame_worker_ns_ += ns; }
+    void AddGuestSleepNs(uint64_t ns) noexcept { frame_guest_sleep_ns_ += ns; }
     void IncrementActiveTextures() noexcept { ++active_textures_; }
     void DecrementActiveTextures() noexcept {
         if (active_textures_ > 0) --active_textures_;
@@ -222,7 +226,11 @@ private:
     std::unordered_map<std::string, std::shared_ptr<void>> state_objects_;
     std::shared_ptr<hle::ComObjectStore> com_store_cache_;
     PerfReporter perf_reporter_;
-    uint64_t frame_d3d_us_ = 0;
+    uint64_t frame_d3d_ns_ = 0;
+    uint64_t frame_worker_ns_ = 0;
+    uint64_t frame_guest_sleep_ns_ = 0;
+    std::chrono::steady_clock::time_point last_frame_end_tp_{};
+    bool has_last_frame_end_ = false;
     uint32_t active_textures_ = 0;
 
     struct DiagCounter {

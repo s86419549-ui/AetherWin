@@ -763,6 +763,9 @@ void RunSuiteD3d83dInput() {
 
     aetherwin::Emulator emu;
     emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.verbose_input_trace = true;
+    emu.Configure(cfg);
 
     std::string console_out;
     std::vector<std::string> logs;
@@ -1109,6 +1112,9 @@ void RunSuiteD3d8TexAudio() {
         refills = std::atoi(console_out.c_str() + rpos + 8);
     }
     Check(refills >= 2, "d3d8_tex_audio cooperative streaming worker refilled >= 2 times (got " + std::to_string(refills) + ")");
+    Check(emu.Cpu().CountHookRunCount() == 0,
+          "d3d8_tex_audio NEVER invoked count_hook/tb_flush during cooperative streaming (count=" +
+              std::to_string(emu.Cpu().CountHookRunCount()) + ")");
 
     // Frame 1: BackBuffer + 2D = 2 draws
     // Frame 2: NO BackBuffer + 3D + 2D = 2 draws (total 4)
@@ -1487,8 +1493,16 @@ void RunSuiteTh12Perf() {
           "th12_perf released DirectSound buffers pruned (remaining=" + std::to_string(audio_bufs) + ")");
 
     bool found_ext_perf = false;
+    size_t input_trace_lines = 0;
     for (const auto& l : logs) {
+        if (l.find("[INPUT][TRACE]") != std::string::npos) {
+            ++input_trace_lines;
+        }
         if (l.find("[PERF]") != std::string::npos &&
+            l.find("maxMs=") != std::string::npos &&
+            l.find("worker=") != std::string::npos &&
+            l.find("gSleep=") != std::string::npos &&
+            l.find("pacing=") != std::string::npos &&
             l.find("activeTex=") != std::string::npos &&
             l.find("metalBufs=") != std::string::npos &&
             l.find("audioBufs=") != std::string::npos &&
@@ -1497,10 +1511,41 @@ void RunSuiteTh12Perf() {
             l.find("rssMB=") != std::string::npos) {
             found_ext_perf = true;
             std::cout << "  " << l << "\n";
-            break;
         }
     }
-    Check(found_ext_perf, "th12_perf [PERF] includes activeTex/metalBufs/audioBufs/jitUsedMB/jitFlushes/rssMB");
+    Check(found_ext_perf, "th12_perf [PERF] includes maxMs/worker/gSleep/pacing/activeTex/metalBufs/audioBufs/jitUsedMB/jitFlushes/rssMB");
+    Check(input_trace_lines == 0, "th12_perf default verbose_input_trace=false emits ZERO [INPUT][TRACE] lines (got " + std::to_string(input_trace_lines) + ")");
+
+    // 3. Stereo-linked peak limiter unit test: 7 simultaneous full-scale sine waves -> 0 clips & healthy RMS
+    {
+        float limiter_gain = 1.0f;
+        uint64_t clips = 0;
+        double sum_sq = 0.0;
+        constexpr uint32_t kSr = 48000;
+        constexpr size_t kFrames = 2000;
+        constexpr float kPi2 = 6.28318530718f;
+        for (size_t i = 0; i < kFrames; ++i) {
+            float mix_l = 0.0f;
+            float mix_r = 0.0f;
+            for (int v = 0; v < 7; ++v) {
+                float freq = 220.0f + 137.0f * static_cast<float>(v);
+                float s = std::sin(kPi2 * freq * static_cast<float>(i) / static_cast<float>(kSr));
+                mix_l += s * 0.60f;
+                mix_r += s * 0.60f;
+            }
+            aetherwin::hle::ApplyStereoPeakLimiter(mix_l, mix_r, limiter_gain, kSr);
+            bool cl = false, cr = false;
+            float ol = aetherwin::hle::ApplySoftClip(mix_l, cl);
+            float or_ = aetherwin::hle::ApplySoftClip(mix_r, cr);
+            if (cl) ++clips;
+            if (cr) ++clips;
+            sum_sq += static_cast<double>(ol) * ol;
+            (void)or_;
+        }
+        double rms = std::sqrt(sum_sq / static_cast<double>(kFrames));
+        Check(clips == 0, "th12_perf stereo peak limiter eliminates clips on 7-voice mix (clips=" + std::to_string(clips) + ")");
+        Check(rms > 0.25, "th12_perf stereo peak limiter preserves healthy loudness RMS=" + std::to_string(rms));
+    }
 }
 
 }  // namespace

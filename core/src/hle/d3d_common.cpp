@@ -252,10 +252,10 @@ struct ScopedD3DTimer {
     std::chrono::steady_clock::time_point t0;
     explicit ScopedD3DTimer(Emulator& e) noexcept : emu(e), t0(std::chrono::steady_clock::now()) {}
     ~ScopedD3DTimer() {
-        auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+        auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - t0).count();
         if (dt > 0) {
-            emu.AddD3DTimeUs(static_cast<uint64_t>(dt));
+            emu.AddD3DTimeNs(static_cast<uint64_t>(dt));
         }
     }
 };
@@ -1098,7 +1098,15 @@ void D3DDeviceState::Present() {
     }
     PumpDirectSoundFrame(emu_, 735);  // ~44100Hz / 60fps
     emu_.AdvanceVirtualClockMs(16);
-    emu_.StepCooperativeTasks();
+    {
+        const auto wt0 = std::chrono::steady_clock::now();
+        emu_.StepCooperativeTasks();
+        auto wns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - wt0).count();
+        if (wns > 0) {
+            emu_.AddWorkerTimeNs(static_cast<uint64_t>(wns));
+        }
+    }
     emu_.NotifyFrameBoundary();
 }
 

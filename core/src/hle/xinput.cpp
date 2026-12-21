@@ -83,11 +83,13 @@ void RegisterXInput(Emulator& emu) {
                 st->last_btns[user_index] = btns;
                 st->last_lx[user_index] = lx;
                 st->last_ly[user_index] = ly;
-                char buf[128];
-                std::snprintf(buf, sizeof(buf),
-                              "[INPUT][TRACE] XInput[%u] btns=0x%04X lx=%d ly=%d",
-                              user_index, btns, static_cast<int>(lx), static_cast<int>(ly));
-                ctx.GetEmulator().Log(LogLevel::Info, buf);
+                if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                    char buf[128];
+                    std::snprintf(buf, sizeof(buf),
+                                  "[INPUT][TRACE] XInput[%u] btns=0x%04X lx=%d ly=%d",
+                                  user_index, btns, static_cast<int>(lx), static_cast<int>(ly));
+                    ctx.GetEmulator().Log(LogLevel::Info, buf);
+                }
             }
         }
         return 0;

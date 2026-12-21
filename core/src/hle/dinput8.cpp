@@ -223,11 +223,13 @@ uint64_t CreateDiDeviceCom(Emulator& emu, DiDeviceKind kind) {
                 dev->range_min[static_cast<size_t>(idx)] = rmin;
                 dev->range_max[static_cast<size_t>(idx)] = rmax;
             }
-            char buf[128];
-            std::snprintf(buf, sizeof(buf),
-                          "[INPUT][TRACE] DirectInput8::SetProperty(DIPROP_RANGE, how=%u, obj=0x%X, min=%d, max=%d)",
-                          dw_how, dw_obj, rmin, rmax);
-            ctx.GetEmulator().Log(LogLevel::Info, buf);
+            if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf),
+                              "[INPUT][TRACE] DirectInput8::SetProperty(DIPROP_RANGE, how=%u, obj=0x%X, min=%d, max=%d)",
+                              dw_how, dw_obj, rmin, rmax);
+                ctx.GetEmulator().Log(LogLevel::Info, buf);
+            }
         } else if (prop == 5) {  // DIPROP_DEADZONE
             uint32_t dz = ctx.Memory().ReadU32(pdiph + 16);
             if (idx == -1) {
@@ -235,11 +237,13 @@ uint64_t CreateDiDeviceCom(Emulator& emu, DiDeviceKind kind) {
             } else if (idx >= 0 && idx < 6) {
                 dev->deadzone[static_cast<size_t>(idx)] = dz;
             }
-            char buf[128];
-            std::snprintf(buf, sizeof(buf),
-                          "[INPUT][TRACE] DirectInput8::SetProperty(DIPROP_DEADZONE, how=%u, obj=0x%X, dz=%u)",
-                          dw_how, dw_obj, dz);
-            ctx.GetEmulator().Log(LogLevel::Info, buf);
+            if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf),
+                              "[INPUT][TRACE] DirectInput8::SetProperty(DIPROP_DEADZONE, how=%u, obj=0x%X, dz=%u)",
+                              dw_how, dw_obj, dz);
+                ctx.GetEmulator().Log(LogLevel::Info, buf);
+            }
         }
         return 0;
     }};
@@ -269,16 +273,18 @@ uint64_t CreateDiDeviceCom(Emulator& emu, DiDeviceKind kind) {
             if (!dev->has_logged_kbd || keys != dev->last_kbd) {
                 dev->has_logged_kbd = true;
                 dev->last_kbd = keys;
-                std::string down_list;
-                for (size_t i = 0; i < 256; ++i) {
-                    if (keys[i] & 0x80U) {
-                        char kb[12];
-                        std::snprintf(kb, sizeof(kb), "%s0x%02zX", down_list.empty() ? "" : ",", i);
-                        down_list += kb;
+                if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                    std::string down_list;
+                    for (size_t i = 0; i < 256; ++i) {
+                        if (keys[i] & 0x80U) {
+                            char kb[12];
+                            std::snprintf(kb, sizeof(kb), "%s0x%02zX", down_list.empty() ? "" : ",", i);
+                            down_list += kb;
+                        }
                     }
+                    ctx.GetEmulator().Log(LogLevel::Info,
+                                          "[INPUT][TRACE] DirectInput8/Keyboard keys=[" + down_list + "]");
                 }
-                ctx.GetEmulator().Log(LogLevel::Info,
-                                      "[INPUT][TRACE] DirectInput8/Keyboard keys=[" + down_list + "]");
             }
         } else if (dev->kind == DiDeviceKind::Mouse) {
             MouseState ms{};
@@ -344,11 +350,13 @@ uint64_t CreateDiDeviceCom(Emulator& emu, DiDeviceKind kind) {
                 dev->last_axes = axes;
                 dev->last_pov = pov0;
                 dev->last_btns = btn_mask;
-                char buf[160];
-                std::snprintf(buf, sizeof(buf),
-                              "[INPUT][TRACE] DirectInput8/Joystick conn=%d lX=%d lY=%d lZ=%d lRx=%d pov=0x%X btns=0x%X",
-                              connected ? 1 : 0, axes[0], axes[1], axes[2], axes[3], pov0, btn_mask);
-                ctx.GetEmulator().Log(LogLevel::Info, buf);
+                if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "[INPUT][TRACE] DirectInput8/Joystick conn=%d lX=%d lY=%d lZ=%d lRx=%d pov=0x%X btns=0x%X",
+                                  connected ? 1 : 0, axes[0], axes[1], axes[2], axes[3], pov0, btn_mask);
+                    ctx.GetEmulator().Log(LogLevel::Info, buf);
+                }
             }
         }
         return 0;
@@ -421,10 +429,12 @@ uint64_t CreateDirectInput8Object(Emulator& emu, bool is_wide) {
         }
         if (!trace_st->logged_enum_devices) {
             trace_st->logged_enum_devices = true;
-            ctx.GetEmulator().Log(LogLevel::Info,
-                                  "[INPUT][TRACE] DirectInput8::EnumDevices(type=" + std::to_string(dev_type) +
-                                      ", gpCount=" + std::to_string(gp_count) +
-                                      ", enumerated=" + std::to_string(emitted) + ")");
+            if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                ctx.GetEmulator().Log(LogLevel::Info,
+                                      "[INPUT][TRACE] DirectInput8::EnumDevices(type=" + std::to_string(dev_type) +
+                                          ", gpCount=" + std::to_string(gp_count) +
+                                          ", enumerated=" + std::to_string(emitted) + ")");
+            }
         }
         return 0;
     }};

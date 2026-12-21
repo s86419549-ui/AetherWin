@@ -54,6 +54,9 @@ struct InputProfile: Codable, Equatable {
     var virtualPadOpacity: Double
     var turboButtons: [String]
     var buttonBindings: [String: String]
+    var profileSchemaVersion: Int?
+
+    static let currentSchemaVersion = 2
 
     static func presetDefault(_ preset: InputPreset) -> InputProfile {
         switch preset {
@@ -66,13 +69,14 @@ struct InputProfile: Codable, Equatable {
                 autoHideVirtualPad: true,
                 touchMode: .stgRelativeDrag,
                 virtualPadOpacity: 0.55,
-                turboButtons: ["DIK_Z"],
+                turboButtons: [],
                 buttonBindings: [
                     "buttonA": "DIK_Z",
                     "buttonB": "DIK_X",
                     "leftShoulder": "DIK_LSHIFT",
                     "buttonMenu": "DIK_ESCAPE"
-                ]
+                ],
+                profileSchemaVersion: currentSchemaVersion
             )
         case .standardGamepad:
             return InputProfile(
@@ -89,7 +93,8 @@ struct InputProfile: Codable, Equatable {
                     "buttonB": "DIK_X",
                     "leftShoulder": "DIK_LSHIFT",
                     "buttonMenu": "DIK_ESCAPE"
-                ]
+                ],
+                profileSchemaVersion: currentSchemaVersion
             )
         case .mouseKeyboard:
             return InputProfile(
@@ -106,7 +111,8 @@ struct InputProfile: Codable, Equatable {
                     "buttonB": "DIK_ESCAPE",
                     "leftShoulder": "DIK_LSHIFT",
                     "buttonMenu": "DIK_ESCAPE"
-                ]
+                ],
+                profileSchemaVersion: currentSchemaVersion
             )
         }
     }
@@ -135,8 +141,16 @@ final class InputProfileStore {
     func loadProfile(for exeURL: URL) -> InputProfile {
         let url = profilesDir.appendingPathComponent("\(profileID(for: exeURL)).json")
         guard let data = try? Data(contentsOf: url),
-              let profile = try? JSONDecoder().decode(InputProfile.self, from: data) else {
+              var profile = try? JSONDecoder().decode(InputProfile.self, from: data) else {
             return InputProfile.presetDefault(.touhouStg)
+        }
+        // Migrate legacy v1 Touhou STG preset that defaulted turboButtons to ["DIK_Z"].
+        if profile.profileSchemaVersion == nil &&
+            profile.preset == .touhouStg &&
+            profile.turboButtons == ["DIK_Z"] {
+            profile.turboButtons = []
+            profile.profileSchemaVersion = InputProfile.currentSchemaVersion
+            saveProfile(profile, for: exeURL)
         }
         return profile
     }

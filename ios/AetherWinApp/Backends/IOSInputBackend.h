@@ -25,6 +25,7 @@ public:
     void SetVibration(uint32_t index, float left_motor, float right_motor) override;
 
     void SetLogCallback(std::function<void(const std::string&)> cb);
+    void SetVerboseTrace(bool enabled) noexcept { verbose_trace_ = enabled; }
     void ReleaseAll();
 
     void ApplyProfileJSON(const std::string& json_str);
@@ -61,6 +62,7 @@ private:
     std::unordered_map<std::string, uint8_t> button_bindings_;
     std::vector<uint8_t> turbo_diks_;
     uint32_t poll_tick_ = 0;
+    bool verbose_trace_ = false;
     mutable std::atomic<uint32_t> trace_log_count_{0};
     std::function<void(const std::string&)> log_cb_;
 };

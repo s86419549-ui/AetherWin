@@ -909,8 +909,9 @@ void MetalRenderBackend::RenderToMTKView(MTKView *view) {
     [enc endEncoding];
 
     const auto t_enc1 = std::chrono::steady_clock::now();
-    const uint64_t encode_us = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t_enc1 - t_enc0).count());
+    const uint64_t encode_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(t_enc1 - t_enc0).count());
+    const uint64_t encode_us = (encode_ns + 500ULL) / 1000ULL;
 
     {
         std::lock_guard<std::mutex> lock(mu_);

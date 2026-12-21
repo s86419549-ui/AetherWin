@@ -268,11 +268,13 @@ void RegisterWinmm(Emulator& emu) {
                 st->last_z[joy_id] = z;
                 st->last_pov[joy_id] = pov;
                 st->last_btns[joy_id] = btns;
-                char buf[160];
-                std::snprintf(buf, sizeof(buf),
-                              "[INPUT][TRACE] joyGetPosEx[%u] x=%u y=%u z=%u pov=%u btns=0x%X",
-                              joy_id, x, y, z, pov, btns);
-                ctx.GetEmulator().Log(LogLevel::Info, buf);
+                if (ctx.GetEmulator().IsVerboseInputTrace()) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf),
+                                  "[INPUT][TRACE] joyGetPosEx[%u] x=%u y=%u z=%u pov=%u btns=0x%X",
+                                  joy_id, x, y, z, pov, btns);
+                    ctx.GetEmulator().Log(LogLevel::Info, buf);
+                }
             }
         }
         return 0;

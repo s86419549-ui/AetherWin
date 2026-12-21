@@ -18,8 +18,10 @@
 #include <fstream>
 #include <limits.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <memory>
 #include <mutex>
+#include <pthread.h>
 #include <signal.h>
 #include <string>
 #include <thread>
@@ -316,6 +318,14 @@ void AetherWinExceptionHandler(NSException *exception) {
     _running.store(true);
     _paused.store(false);
     _emuThread = std::thread([self]() {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        mach_timebase_info_data_t tb{};
+        mach_timebase_info(&tb);
+        auto ns_to_mach = [&](uint64_t ns) -> uint64_t {
+            if (tb.numer == 0) return ns;
+            return (ns * tb.denom) / tb.numer;
+        };
+
         using clock = std::chrono::steady_clock;
         constexpr auto kTargetFrame = std::chrono::microseconds(16667);
         auto fps_window_start = clock::now();
@@ -343,8 +353,11 @@ void AetherWinExceptionHandler(NSException *exception) {
                 fps_window_start = now;
             }
             if (now < next_deadline) {
-                std::this_thread::sleep_until(next_deadline);
-            } else if (now - next_deadline > std::chrono::milliseconds(34)) {
+                auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(next_deadline - now).count();
+                if (wait_ns > 0) {
+                    mach_wait_until(mach_absolute_time() + ns_to_mach(static_cast<uint64_t>(wait_ns)));
+                }
+            } else if (now - next_deadline > kTargetFrame) {
                 next_deadline = now;
             }
         }

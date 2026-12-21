@@ -106,7 +106,10 @@ bool Emulator::LoadExecutable(const std::filesystem::path& exe_path, std::string
     state_objects_.clear();
     com_store_cache_.reset();
     perf_reporter_.Reset();
-    frame_d3d_us_ = 0;
+    frame_d3d_ns_ = 0;
+    frame_worker_ns_ = 0;
+    frame_guest_sleep_ns_ = 0;
+    has_last_frame_end_ = false;
     diag_counts_.clear();
     diag_summary_emitted_ = false;
     exit_dump_emitted_ = false;
@@ -264,9 +267,16 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
         return false;
     }
     const auto frame_t0 = std::chrono::steady_clock::now();
+    uint64_t pacing_us = 0;
+    if (has_last_frame_end_ && frame_t0 > last_frame_end_tp_) {
+        pacing_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(frame_t0 - last_frame_end_tp_).count());
+    }
     running_ = true;
     frame_boundary_hit_ = false;
-    frame_d3d_us_ = 0;
+    frame_d3d_ns_ = 0;
+    frame_worker_ns_ = 0;
+    frame_guest_sleep_ns_ = 0;
     uint64_t sentinel = GetReturnSentinel();
 
     for (uint32_t step = 0; step < max_hle_steps_per_frame && running_ && !exited_ && !faulted_ && !frame_boundary_hit_; ++step) {
@@ -306,22 +316,35 @@ bool Emulator::RunFrame(uint32_t max_hle_steps_per_frame) {
         }
     }
     if (!exited_ && !faulted_ && !d3d_device_active_) {
+        const auto wt0 = std::chrono::steady_clock::now();
         StepCooperativeTasks();
+        const auto wt1 = std::chrono::steady_clock::now();
+        auto wns = std::chrono::duration_cast<std::chrono::nanoseconds>(wt1 - wt0).count();
+        if (wns > 0) AddWorkerTimeNs(static_cast<uint64_t>(wns));
     }
     if (frame_boundary_hit_ && !faulted_) {
         const auto frame_t1 = std::chrono::steady_clock::now();
-        const uint64_t total_us = static_cast<uint64_t>(
+        last_frame_end_tp_ = frame_t1;
+        has_last_frame_end_ = true;
+        const uint64_t run_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(frame_t1 - frame_t0).count());
-        const uint64_t d3d_us = frame_d3d_us_;
-        const uint64_t cpu_us = (total_us > d3d_us) ? (total_us - d3d_us) : 0;
+        const uint64_t d3d_us = (frame_d3d_ns_ + 500ULL) / 1000ULL;
+        const uint64_t worker_us = (frame_worker_ns_ + 500ULL) / 1000ULL;
+        const uint64_t guest_sleep_us = (frame_guest_sleep_ns_ + 500ULL) / 1000ULL;
+        const uint64_t accounted = d3d_us + worker_us + guest_sleep_us;
+        const uint64_t cpu_us = (run_us > accounted) ? (run_us - accounted) : 0;
+        const uint64_t total_period_us = run_us + pacing_us;
         RenderFrameStats rstats{};
         if (render_backend_) {
             rstats = render_backend_->GetLastFrameStats();
         }
         PerfFrameSample sample;
-        sample.frame_us = std::max<uint64_t>(1, total_us);
+        sample.frame_us = std::max<uint64_t>(1, total_period_us);
         sample.cpu_emu_us = cpu_us;
         sample.d3d_us = d3d_us;
+        sample.worker_us = worker_us;
+        sample.guest_sleep_us = guest_sleep_us;
+        sample.pacing_us = pacing_us;
         sample.metal_encode_us = rstats.metal_encode_us;
         sample.present_wait_us = rstats.present_wait_us;
         sample.draws = rstats.draw_op_count;
@@ -597,8 +620,13 @@ void Emulator::RunWorkerSlice(const std::shared_ptr<GuestThread>& th) {
     }
 
     constexpr uint32_t kMaxWorkerSteps = 256;
-    constexpr size_t kInsnsPerStep = 200000;
+    const auto slice_start = std::chrono::steady_clock::now();
+    constexpr auto kMaxWorkerWallTime = std::chrono::milliseconds(4);
     for (uint32_t step = 0; step < kMaxWorkerSteps && !worker_yielded_ && !th->exited && !exited_ && !faulted_; ++step) {
+        if (!config_.deterministic_clock && step > 0 &&
+            (std::chrono::steady_clock::now() - slice_start) >= kMaxWorkerWallTime) {
+            break;
+        }
         uint64_t ip = cpu_.GetIP();
         if (ip == sentinel) {
             uint64_t ret = (loaded_image_.arch == Arch::X86_64)
@@ -608,7 +636,8 @@ void Emulator::RunWorkerSlice(const std::shared_ptr<GuestThread>& th) {
             th->exited = true;
             break;
         }
-        RunStopReason reason = cpu_.RunUntil(ip, sentinel, kInsnsPerStep);
+        // Always pass count=0 so Unicorn never attaches count_hook or flushes the 32MB JIT cache.
+        RunStopReason reason = cpu_.RunUntil(ip, sentinel, 0);
         if (reason == RunStopReason::StubCall) {
             auto stub_id = cpu_.PendingStubId();
             cpu_.ClearPendingStub();

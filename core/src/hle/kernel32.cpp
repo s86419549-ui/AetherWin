@@ -868,15 +868,29 @@ void RegisterKernel32(Emulator& emu) {
         if (emu.IsDeterministicClock()) {
             emu.AdvanceVirtualClockMs(ms == 0 ? 1 : ms);
         } else {
+            const auto st0 = std::chrono::steady_clock::now();
             if (ms == 0) {
                 std::this_thread::yield();
             } else if (ms == 1) {
-                std::this_thread::sleep_for(std::chrono::microseconds(500));
+                std::this_thread::sleep_for(std::chrono::microseconds(emu.IsD3DDeviceActive() ? 250 : 500));
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(std::min<uint32_t>(ms, 16U)));
             }
+            const auto sns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - st0).count();
+            if (sns > 0) {
+                emu.AddGuestSleepNs(static_cast<uint64_t>(sns));
+            }
         }
-        emu.StepCooperativeTasks();
+        {
+            const auto wt0 = std::chrono::steady_clock::now();
+            emu.StepCooperativeTasks();
+            const auto wns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - wt0).count();
+            if (wns > 0) {
+                emu.AddWorkerTimeNs(static_cast<uint64_t>(wns));
+            }
+        }
         if (!emu.IsD3DDeviceActive()) {
             emu.NotifyFrameBoundary();
         }

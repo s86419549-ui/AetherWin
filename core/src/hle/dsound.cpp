@@ -92,6 +92,7 @@ struct DirectSoundState {
     std::atomic<uint64_t> notify_fires{0};
     std::chrono::steady_clock::time_point last_stats_log{};
     bool has_logged_stats = false;
+    float limiter_gain = 1.0f;
     std::vector<uint8_t> unlock_scratch1;
     std::vector<uint8_t> unlock_scratch2;
 };
@@ -211,7 +212,7 @@ void MixActiveBuffersFloat(DirectSoundState& st, float* out_interleaved, size_t 
     if (!out_interleaved || frame_count == 0) return;
     const uint32_t out_rate = output_sample_rate ? output_sample_rate : 44100U;
     const float ramp_step = 1.0f / static_cast<float>(std::max<uint32_t>(1U, (out_rate * 25U) / 10000U));  // 2.5ms
-    constexpr float kMixHeadroom = 0.70f;
+    constexpr float kMixHeadroom = 0.60f;
 
     constexpr size_t kChunkFrames = 512;
     float accum[kChunkFrames * 2];
@@ -297,11 +298,16 @@ void MixActiveBuffersFloat(DirectSoundState& st, float* out_interleaved, size_t 
         }
 
         uint64_t clips_in_chunk = 0;
-        for (size_t i = 0; i < chunk * 2; ++i) {
-            bool clipped = false;
-            float out = ApplySoftClip(accum[i] * kMixHeadroom, clipped);
-            if (clipped) ++clips_in_chunk;
-            out_interleaved[offset * 2 + i] = out;
+        for (size_t i = 0; i < chunk; ++i) {
+            float l = accum[i * 2 + 0] * kMixHeadroom;
+            float r = accum[i * 2 + 1] * kMixHeadroom;
+            ApplyStereoPeakLimiter(l, r, st.limiter_gain, out_rate);
+            bool clipped_l = false;
+            bool clipped_r = false;
+            out_interleaved[(offset + i) * 2 + 0] = ApplySoftClip(l, clipped_l);
+            out_interleaved[(offset + i) * 2 + 1] = ApplySoftClip(r, clipped_r);
+            if (clipped_l) ++clips_in_chunk;
+            if (clipped_r) ++clips_in_chunk;
         }
         if (clips_in_chunk > 0) {
             st.clip_count.fetch_add(clips_in_chunk, std::memory_order_relaxed);
@@ -882,6 +888,23 @@ void ComputePanGains(int32_t pan_mb, float& out_left, float& out_right) {
         out_left = VolumeMillibelsToGain(-clamped);
         out_right = 1.0f;
     }
+}
+
+void ApplyStereoPeakLimiter(float& l, float& r, float& limiter_gain, uint32_t sample_rate) {
+    constexpr float kCeiling = 0.82f;  // Safely below ApplySoftClip threshold (0.85f)
+    const uint32_t sr = std::max<uint32_t>(8000U, sample_rate);
+    const float release_coeff = 1.0f - std::exp(-1.0f / (0.120f * static_cast<float>(sr)));  // ~120ms release
+
+    const float peak = std::max(std::fabs(l), std::fabs(r));
+    const float target_gain = (peak > kCeiling) ? (kCeiling / peak) : 1.0f;
+    if (target_gain < limiter_gain) {
+        limiter_gain = target_gain;  // Immediate attack prevents transient overshoot/clipping
+    } else {
+        limiter_gain += (1.0f - limiter_gain) * release_coeff;
+    }
+    limiter_gain = std::clamp(limiter_gain, 0.0f, 1.0f);
+    l *= limiter_gain;
+    r *= limiter_gain;
 }
 
 float ApplySoftClip(float x, bool& clipped) {

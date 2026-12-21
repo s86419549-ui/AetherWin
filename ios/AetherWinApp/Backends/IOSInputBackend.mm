@@ -4,6 +4,7 @@
 #import <GameController/GameController.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -195,7 +196,7 @@ void IOSInputBackend::SetLogCallback(std::function<void(const std::string&)> cb)
 }
 
 void IOSInputBackend::EmitTrace(const std::function<void(const std::string&)>& cb, const std::string& msg) const {
-    if (!cb) return;
+    if (!verbose_trace_ || !cb) return;
     constexpr uint32_t kMaxInputTracePerSession = 32;
     if (trace_log_count_.fetch_add(1, std::memory_order_relaxed) < kMaxInputTracePerSession) {
         cb(msg);
@@ -271,10 +272,14 @@ void IOSInputBackend::GetKeyboardState(uint8_t dik_keys[256]) {
             if (gp.buttonMenu.isPressed && button_bindings_.count("buttonMenu")) dik_keys[button_bindings_["buttonMenu"]] = 0x80;
         }
     }
-    // Turbo toggle every 2 polls
-    if ((poll_tick_ & 1U) != 0) {
-        for (uint8_t td : turbo_diks_) {
-            if (dik_keys[td] & 0x80) dik_keys[td] = 0x00;
+    // Time-based turbo gating (~15Hz: 33ms on / 33ms off) only when explicitly configured
+    if (!turbo_diks_.empty()) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (((ms / 33) & 1) != 0) {
+            for (uint8_t td : turbo_diks_) {
+                if (dik_keys[td] & 0x80) dik_keys[td] = 0x00;
+            }
         }
     }
 }
