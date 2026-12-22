@@ -338,6 +338,15 @@ FontDesc GetDcFontDesc(Emulator& emu, const GdiDC& dc) {
     return FontDesc{};
 }
 
+bool IsWhitespaceOnly(std::u16string_view text) noexcept {
+    for (char16_t ch : text) {
+        if (ch != u' ' && ch != u'\t' && ch != u'\u3000' && ch != u'\r' && ch != u'\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
 void LogFirstTextDraw(Emulator& emu, ITextRasterizer& rast, const FontDesc& font,
                       const GdiBitmap& bmp, std::u16string_view text) {
     std::string preview = Utf16ToUtf8(text.substr(0, std::min<size_t>(text.size(), 24)));
@@ -351,10 +360,37 @@ void LogFirstTextDraw(Emulator& emu, ITextRasterizer& rast, const FontDesc& font
     emu.LogOnceOrCount(LogLevel::Info, "GDI:TextDraw", oss.str());
 }
 
+void LogNonWhitespaceTextDraw(Emulator& emu, const char* api_name, int32_t x, int32_t y,
+                              const GdiDC& dc, ITextRasterizer& rast, const FontDesc& font,
+                              const GdiBitmap& bmp, uint32_t non_zero_px, std::u16string_view text) {
+    if (IsWhitespaceOnly(text)) return;
+    auto st = GetOrCreateGdiState(emu);
+    if (st->non_ws_text_log_count >= 10) return;
+    ++st->non_ws_text_log_count;
+    std::string preview = Utf16ToUtf8(text.substr(0, std::min<size_t>(text.size(), 24)));
+    char hex_col[16];
+    std::snprintf(hex_col, sizeof(hex_col), "0x%06X", dc.text_color & 0x00FFFFFFU);
+    std::ostringstream oss;
+    oss << "[GDI][TEXT] #" << st->non_ws_text_log_count
+        << " api=" << (api_name ? api_name : "Unknown")
+        << " pos=(" << x << "," << y << ")"
+        << " color=" << hex_col
+        << " bkMode=" << dc.bk_mode
+        << " dib=" << bmp.width << "x" << std::abs(bmp.height)
+        << "(" << bmp.bpp << "bpp," << (bmp.height > 0 ? "bottom-up" : "top-down") << ")"
+        << " nonZeroPx=" << non_zero_px
+        << " rasterizer=" << rast.Name()
+        << " face=\"" << (font.face_name_utf8.empty() ? "default" : font.face_name_utf8) << "\""
+        << " h=" << font.height
+        << " text=\"" << preview << "\"";
+    emu.Log(LogLevel::Info, oss.str());
+}
+
 void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
                       std::u16string_view text, uint32_t eto_options,
                       bool has_clip_rect, int32_t clip_l, int32_t clip_t, int32_t clip_r, int32_t clip_b,
-                      const std::vector<int32_t>* dx_array) {
+                      const std::vector<int32_t>* dx_array, const char* api_name,
+                      int32_t* out_width = nullptr, int32_t* out_height = nullptr) {
     if (dc.selected_bitmap == 0) return;
     auto bmp = emu.Handles().Get<GdiBitmap>(dc.selected_bitmap, HandleKind::Bitmap);
     if (!bmp || bmp->width == 0 || bmp->height == 0) return;
@@ -390,11 +426,14 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
     uint8_t fg_r = ColorRefR(dc.text_color);
     uint8_t fg_g = ColorRefG(dc.text_color);
     uint8_t fg_b = ColorRefB(dc.text_color);
+    uint32_t non_zero_px = 0;
 
     if (dx_array && dx_array->size() >= text.size()) {
         FontMetricsInfo fm = rast.GetFontMetrics(font);
         int32_t total_adv = 0;
         for (size_t i = 0; i < text.size(); ++i) total_adv += (*dx_array)[i];
+        if (out_width) *out_width = total_adv;
+        if (out_height) *out_height = fm.height;
         int32_t origin_x = x;
         int32_t origin_y = y;
         uint32_t halign = dc.text_align & 0x06U;
@@ -422,16 +461,20 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
                     int32_t dx = pen_x + static_cast<int32_t>(rx);
                     if (dx < bounds_l || dx >= bounds_r) continue;
                     uint8_t cov = rt.alpha[static_cast<size_t>(ry) * rt.width + rx];
+                    if (cov > 0) ++non_zero_px;
                     BlendTextCoverage(*bmp, row, static_cast<uint32_t>(dx), fg_r, fg_g, fg_b, cov);
                 }
             }
             pen_x += (*dx_array)[i];
         }
         FlushDibBuffer(emu, buf);
+        LogNonWhitespaceTextDraw(emu, api_name, x, y, dc, rast, font, *bmp, non_zero_px, text);
         return;
     }
 
     RasterizedText rt = rast.RasterizeText(font, text);
+    if (out_width) *out_width = rt.advance_x;
+    if (out_height) *out_height = static_cast<int32_t>(rt.height);
     int32_t origin_x = x;
     int32_t origin_y = y;
     uint32_t halign = dc.text_align & 0x06U;
@@ -458,11 +501,13 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
             int32_t dx = origin_x + static_cast<int32_t>(rx);
             if (dx < bounds_l || dx >= bounds_r) continue;
             uint8_t cov = rt.alpha[static_cast<size_t>(ry) * rt.width + rx];
+            if (cov > 0) ++non_zero_px;
             BlendTextCoverage(*bmp, row, static_cast<uint32_t>(dx), fg_r, fg_g, fg_b, cov);
         }
     }
 
     FlushDibBuffer(emu, buf);
+    LogNonWhitespaceTextDraw(emu, api_name, x, y, dc, rast, font, *bmp, non_zero_px, text);
 }
 
 std::u16string ReadGuestText(HleContext& ctx, uint64_t ptr, int32_t count, bool wide) {
@@ -478,6 +523,7 @@ std::u16string ReadGuestText(HleContext& ctx, uint64_t ptr, int32_t count, bool 
         for (size_t i = 0; i < n; ++i) {
             uint16_t ch = static_cast<uint16_t>(raw[i * 2]) |
                           (static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+            if (ch == 0) break;
             out.push_back(static_cast<char16_t>(ch));
         }
         return out;
@@ -489,6 +535,10 @@ std::u16string ReadGuestText(HleContext& ctx, uint64_t ptr, int32_t count, bool 
         size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
         bytes.resize(n);
         ctx.Memory().ReadBytes(ptr, bytes.data(), n);
+        size_t nul = bytes.find('\0');
+        if (nul != std::string::npos) {
+            bytes.resize(nul);
+        }
     }
     return Cp932ToUtf16(bytes);
 }
@@ -519,9 +569,14 @@ void ReadDibHeaderExtras(MemoryManager& mem, uint64_t pbmi, uint32_t bi_size, Gd
     uint64_t extra_addr = pbmi + (bi_size >= 40 ? bi_size : 40);
 
     if (bmp.compression == kBiBitfields && bmp.bpp == 16) {
-        bmp.r_mask = mem.ReadU32(extra_addr + 0);
-        bmp.g_mask = mem.ReadU32(extra_addr + 4);
-        bmp.b_mask = mem.ReadU32(extra_addr + 8);
+        // Channel masks sit at offset +40 in BITMAPINFOHEADER, V4, and V5 headers.
+        const uint64_t mask_addr = pbmi + 40;
+        bmp.r_mask = mem.ReadU32(mask_addr + 0);
+        bmp.g_mask = mem.ReadU32(mask_addr + 4);
+        bmp.b_mask = mem.ReadU32(mask_addr + 8);
+        if (bi_size >= 56) {
+            bmp.a_mask = mem.ReadU32(mask_addr + 12);
+        }
         if (bmp.r_mask == 0 && bmp.g_mask == 0 && bmp.b_mask == 0) {
             bmp.r_mask = 0x7C00U;
             bmp.g_mask = 0x03E0U;
@@ -602,7 +657,8 @@ uint64_t TextOutImpl(HleContext& ctx, bool wide) {
     int32_t count = ctx.ArgI32(4);
     if (count < 0) count = 0;
     std::u16string text = ReadGuestText(ctx, str_ptr, count, wide);
-    RenderTextAtToDc(ctx.GetEmulator(), *dc, x, y, text, 0, false, 0, 0, 0, 0, nullptr);
+    RenderTextAtToDc(ctx.GetEmulator(), *dc, x, y, text, 0, false, 0, 0, 0, 0, nullptr,
+                     wide ? "TextOutW" : "TextOutA");
     return 1;
 }
 
@@ -637,7 +693,8 @@ uint64_t ExtTextOutImpl(HleContext& ctx, bool wide) {
     }
 
     RenderTextAtToDc(ctx.GetEmulator(), *dc, x, y, text, options, has_rect, cl, ct, cr, cb,
-                     dx_arr.empty() ? nullptr : &dx_arr);
+                     dx_arr.empty() ? nullptr : &dx_arr,
+                     wide ? "ExtTextOutW" : "ExtTextOutA");
     return 1;
 }
 
@@ -1002,9 +1059,18 @@ int32_t GdiDrawTextUtf16(Emulator& emu, uint64_t hdc_handle,
             lx = rr - line_widths[i];
         }
         int32_t ly = start_y + static_cast<int32_t>(i) * line_h;
-        RenderTextAtToDc(emu, draw_dc, lx, ly, lines[i], eto, !noclip, rl, rt, rr, rb, nullptr);
+        RenderTextAtToDc(emu, draw_dc, lx, ly, lines[i], eto, !noclip, rl, rt, rr, rb, nullptr, "DrawText");
     }
     return total_h;
+}
+
+int32_t GdiTextOutUtf16(Emulator& emu, uint64_t hdc_handle, int32_t x, int32_t y,
+                        std::u16string_view text, const char* api_name,
+                        int32_t* out_width, int32_t* out_height) {
+    auto dc = emu.Handles().Get<GdiDC>(hdc_handle, HandleKind::DC);
+    if (!dc) return 0;
+    RenderTextAtToDc(emu, *dc, x, y, text, 0, false, 0, 0, 0, 0, nullptr, api_name, out_width, out_height);
+    return 1;
 }
 
 void PresentBitmapToRenderBackend(Emulator& emu, const GdiBitmap& bmp, uint32_t dst_w, uint32_t dst_h) {
@@ -1538,6 +1604,121 @@ void RegisterGdi32(Emulator& emu) {
     });
     d.Register("gdi32.dll", "GetGlyphOutlineW", CallingConv::Stdcall, 7, [](HleContext& ctx) -> uint64_t {
         return GetGlyphOutlineImpl(ctx, true);
+    });
+
+    d.Register("gdi32.dll", "GetDeviceCaps", CallingConv::Stdcall, 2, [](HleContext& ctx) -> uint64_t {
+        int32_t index = ctx.ArgI32(1);
+        switch (index) {
+            case 8: return 640;   // HORZRES
+            case 10: return 480;  // VERTRES
+            case 12: return 32;   // BITSPIXEL
+            case 14: return 1;    // PLANES
+            case 88: return 96;   // LOGPIXELSX
+            case 90: return 96;   // LOGPIXELSY
+            default: return 1;
+        }
+    });
+
+    auto get_text_face = [](HleContext& ctx, bool wide) -> uint64_t {
+        auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
+        int32_t c = ctx.ArgI32(1);
+        uint64_t buf = ctx.Arg(2);
+        FontDesc font = dc ? GetDcFontDesc(ctx.GetEmulator(), *dc) : FontDesc{};
+        std::string utf8 = font.face_name_utf8.empty() ? "MS Gothic" : font.face_name_utf8;
+        if (wide) {
+            std::u16string u16 = Utf8ToUtf16(utf8);
+            if (!buf || c <= 0) return static_cast<uint64_t>(u16.size() + 1);
+            size_t copy_n = std::min<size_t>(u16.size(), static_cast<size_t>(c - 1));
+            for (size_t i = 0; i < copy_n; ++i) {
+                ctx.Memory().WriteU16(buf + i * 2, static_cast<uint16_t>(u16[i]));
+            }
+            ctx.Memory().WriteU16(buf + copy_n * 2, 0);
+            return static_cast<uint64_t>(copy_n + 1);
+        }
+        std::string sj = Utf8ToCp932(utf8);
+        if (!buf || c <= 0) return static_cast<uint64_t>(sj.size() + 1);
+        size_t copy_n = std::min<size_t>(sj.size(), static_cast<size_t>(c - 1));
+        if (copy_n > 0) ctx.Memory().WriteBytes(buf, sj.data(), copy_n);
+        ctx.Memory().WriteU8(buf + copy_n, 0);
+        return static_cast<uint64_t>(copy_n + 1);
+    };
+    d.Register("gdi32.dll", "GetTextFaceA", CallingConv::Stdcall, 3, [get_text_face](HleContext& ctx) -> uint64_t {
+        return get_text_face(ctx, false);
+    });
+    d.Register("gdi32.dll", "GetTextFaceW", CallingConv::Stdcall, 3, [get_text_face](HleContext& ctx) -> uint64_t {
+        return get_text_face(ctx, true);
+    });
+
+    auto get_char_width = [](HleContext& ctx, bool wide) -> uint64_t {
+        auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
+        uint32_t first = static_cast<uint32_t>(ctx.Arg(1));
+        uint32_t last = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t buf = ctx.Arg(3);
+        if (!buf || last < first || (last - first) > 1024) return 0;
+        FontDesc font = dc ? GetDcFontDesc(ctx.GetEmulator(), *dc) : FontDesc{};
+        ITextRasterizer& rast = GetActiveTextRasterizer(ctx.GetEmulator());
+        for (uint32_t c = first; c <= last; ++c) {
+            char16_t ch = static_cast<char16_t>(c & 0xFFFFU);
+            if (!wide && c > 0xFFU) {
+                char mb[2] = {static_cast<char>((c >> 8) & 0xFFU), static_cast<char>(c & 0xFFU)};
+                std::u16string u16 = Cp932ToUtf16(std::string_view(mb, 2));
+                if (!u16.empty()) ch = u16[0];
+            }
+            int32_t w = 0, h = 0;
+            rast.MeasureText(font, std::u16string_view(&ch, 1), w, h);
+            ctx.Memory().WriteU32(buf + static_cast<uint64_t>(c - first) * 4, static_cast<uint32_t>(w));
+        }
+        return 1;
+    };
+    d.Register("gdi32.dll", "GetCharWidth32A", CallingConv::Stdcall, 4, [get_char_width](HleContext& ctx) -> uint64_t {
+        return get_char_width(ctx, false);
+    });
+    d.Register("gdi32.dll", "GetCharWidth32W", CallingConv::Stdcall, 4, [get_char_width](HleContext& ctx) -> uint64_t {
+        return get_char_width(ctx, true);
+    });
+    d.Register("gdi32.dll", "GetCharWidthA", CallingConv::Stdcall, 4, [get_char_width](HleContext& ctx) -> uint64_t {
+        return get_char_width(ctx, false);
+    });
+    d.Register("gdi32.dll", "GetCharWidthW", CallingConv::Stdcall, 4, [get_char_width](HleContext& ctx) -> uint64_t {
+        return get_char_width(ctx, true);
+    });
+
+    auto get_char_abc = [](HleContext& ctx, bool wide) -> uint64_t {
+        auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
+        uint32_t first = static_cast<uint32_t>(ctx.Arg(1));
+        uint32_t last = static_cast<uint32_t>(ctx.Arg(2));
+        uint64_t buf = ctx.Arg(3);
+        if (!buf || last < first || (last - first) > 1024) return 0;
+        FontDesc font = dc ? GetDcFontDesc(ctx.GetEmulator(), *dc) : FontDesc{};
+        ITextRasterizer& rast = GetActiveTextRasterizer(ctx.GetEmulator());
+        for (uint32_t c = first; c <= last; ++c) {
+            char16_t ch = static_cast<char16_t>(c & 0xFFFFU);
+            if (!wide && c > 0xFFU) {
+                char mb[2] = {static_cast<char>((c >> 8) & 0xFFU), static_cast<char>(c & 0xFFU)};
+                std::u16string u16 = Cp932ToUtf16(std::string_view(mb, 2));
+                if (!u16.empty()) ch = u16[0];
+            }
+            int32_t w = 0, h = 0;
+            rast.MeasureText(font, std::u16string_view(&ch, 1), w, h);
+            uint64_t dst = buf + static_cast<uint64_t>(c - first) * 12;
+            ctx.Memory().WriteU32(dst + 0, 0);
+            ctx.Memory().WriteU32(dst + 4, static_cast<uint32_t>(w));
+            ctx.Memory().WriteU32(dst + 8, 0);
+        }
+        return 1;
+    };
+    d.Register("gdi32.dll", "GetCharABCWidthsA", CallingConv::Stdcall, 4, [get_char_abc](HleContext& ctx) -> uint64_t {
+        return get_char_abc(ctx, false);
+    });
+    d.Register("gdi32.dll", "GetCharABCWidthsW", CallingConv::Stdcall, 4, [get_char_abc](HleContext& ctx) -> uint64_t {
+        return get_char_abc(ctx, true);
+    });
+
+    d.Register("gdi32.dll", "SetMapMode", CallingConv::Stdcall, 2, [](HleContext&) -> uint64_t {
+        return 1;  // MM_TEXT
+    });
+    d.Register("gdi32.dll", "GetMapMode", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t {
+        return 1;  // MM_TEXT
     });
 }
 

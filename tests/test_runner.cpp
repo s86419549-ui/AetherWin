@@ -1645,10 +1645,16 @@ void RunSuiteGdiText() {
 
     std::string console_out;
     bool saw_gdi_text_log = false;
+    bool saw_nonzero_diag = false;
     emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
     emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
         if (msg.find("[GDI][TEXT]") != std::string::npos) {
             saw_gdi_text_log = true;
+            auto pos = msg.find("nonZeroPx=");
+            if (pos != std::string::npos) {
+                unsigned long nz = std::strtoul(msg.c_str() + pos + 10, nullptr, 10);
+                if (nz > 0) saw_nonzero_diag = true;
+            }
             std::cout << "  " << msg << "\n";
         }
         if (lvl == aetherwin::LogLevel::Error) {
@@ -1664,6 +1670,27 @@ void RunSuiteGdiText() {
     Check(console_out.find("GDI_TEXT_OK") != std::string::npos,
           "gdi_text guest OK (" + console_out + ")");
     Check(saw_gdi_text_log, "gdi_text emitted one-time [GDI][TEXT] diagnostic log");
+    Check(saw_nonzero_diag, "gdi_text emitted non-whitespace [GDI][TEXT] log with nonZeroPx > 0");
+
+    // Verify D3D8 A4R4G4B4 dynamic texture re-upload (3 LockRect/UnlockRect cycles)
+    bool found_reupload_tex = false;
+    bool cyan_pixel_ok = false;
+    for (const auto& kv : render.Textures()) {
+        uint32_t updates = render.TextureUpdateCount(kv.first);
+        if (updates >= 3 && kv.second.width == 256 && kv.second.height == 64) {
+            found_reupload_tex = true;
+            size_t off = (4U * kv.second.width + 4U) * 4U;
+            if (off + 4 <= kv.second.rgba.size()) {
+                const uint8_t r = kv.second.rgba[off + 0];
+                const uint8_t g = kv.second.rgba[off + 1];
+                const uint8_t b = kv.second.rgba[off + 2];
+                const uint8_t a = kv.second.rgba[off + 3];
+                cyan_pixel_ok = (r == 0 && g == 255 && b == 255 && a == 255);
+            }
+        }
+    }
+    Check(found_reupload_tex, "gdi_text D3D8 A4R4G4B4 texture re-uploaded >= 3 times");
+    Check(cyan_pixel_ok, "gdi_text 3rd LockRect/UnlockRect wrote opaque cyan (0,255,255,255) at (4,4)");
 }
 
 }  // namespace

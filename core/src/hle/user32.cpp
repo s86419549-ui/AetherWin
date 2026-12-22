@@ -937,6 +937,7 @@ void RegisterUser32(Emulator& emu) {
                     for (size_t i = 0; i < n; ++i) {
                         uint16_t ch = static_cast<uint16_t>(raw[i * 2]) |
                                       (static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+                        if (ch == 0) break;
                         u16.push_back(static_cast<char16_t>(ch));
                     }
                 }
@@ -948,6 +949,8 @@ void RegisterUser32(Emulator& emu) {
                     size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
                     bytes.resize(n);
                     ctx.Memory().ReadBytes(text_ptr, bytes.data(), n);
+                    size_t nul = bytes.find('\0');
+                    if (nul != std::string::npos) bytes.resize(nul);
                 }
                 u16 = Cp932ToUtf16(bytes);
             }
@@ -959,6 +962,54 @@ void RegisterUser32(Emulator& emu) {
     });
     d.Register("user32.dll", "DrawTextW", CallingConv::Stdcall, 5, [draw_text_common](HleContext& ctx) -> uint64_t {
         return draw_text_common(ctx, true);
+    });
+
+    auto tabbed_text_out = [](HleContext& ctx, bool wide) -> uint64_t {
+        uint64_t hdc = ctx.Arg(0);
+        int32_t x = ctx.ArgI32(1);
+        int32_t y = ctx.ArgI32(2);
+        uint64_t text_ptr = ctx.Arg(3);
+        int32_t count = ctx.ArgI32(4);
+        std::u16string u16;
+        if (text_ptr && count != 0) {
+            if (wide) {
+                if (count < 0) {
+                    u16 = ctx.Memory().ReadWString(text_ptr, 4096);
+                } else {
+                    size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
+                    std::vector<uint8_t> raw(n * 2);
+                    ctx.Memory().ReadBytes(text_ptr, raw.data(), raw.size());
+                    for (size_t i = 0; i < n; ++i) {
+                        uint16_t ch = static_cast<uint16_t>(raw[i * 2]) |
+                                      (static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+                        if (ch == 0) break;
+                        u16.push_back(static_cast<char16_t>(ch));
+                    }
+                }
+            } else {
+                std::string bytes;
+                if (count < 0) {
+                    bytes = ctx.Memory().ReadCString(text_ptr, 4096);
+                } else {
+                    size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
+                    bytes.resize(n);
+                    ctx.Memory().ReadBytes(text_ptr, bytes.data(), n);
+                    size_t nul = bytes.find('\0');
+                    if (nul != std::string::npos) bytes.resize(nul);
+                }
+                u16 = Cp932ToUtf16(bytes);
+            }
+        }
+        int32_t w = 0, h = 0;
+        GdiTextOutUtf16(ctx.GetEmulator(), hdc, x, y, u16,
+                        wide ? "TabbedTextOutW" : "TabbedTextOutA", &w, &h);
+        return (static_cast<uint64_t>(h & 0xFFFF) << 16) | static_cast<uint64_t>(w & 0xFFFF);
+    };
+    d.Register("user32.dll", "TabbedTextOutA", CallingConv::Stdcall, 8, [tabbed_text_out](HleContext& ctx) -> uint64_t {
+        return tabbed_text_out(ctx, false);
+    });
+    d.Register("user32.dll", "TabbedTextOutW", CallingConv::Stdcall, 8, [tabbed_text_out](HleContext& ctx) -> uint64_t {
+        return tabbed_text_out(ctx, true);
     });
 }
 

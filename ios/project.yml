@@ -15,8 +15,8 @@ targets:
       path: AetherWinApp/Info.plist
       properties:
         CFBundleDisplayName: AetherWin
-        CFBundleShortVersionString: "0.4.11"
-        CFBundleVersion: "15"
+        CFBundleShortVersionString: "0.4.12"
+        CFBundleVersion: "16"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true

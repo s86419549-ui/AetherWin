@@ -2,6 +2,27 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.12] - 2026-12-22
+
+### Fixed
+- **東方妖々夢 (`th07.exe`) CoreText 描画時の会話セリフ空欄問題の根本修正（RGBA 描画・明示的白 `CGColor`・実コンテキスト bounds 計測）**:
+  - **根本原因**:
+    1. `CoreTextRasterizer.mm` が `NSAttributedString` に `kCTForegroundColorFromContextAttributeName: @YES` のみを指定し、`DeviceGray`（`kCGImageAlphaNone`）の `CGBitmapContext` へ `CGContextSetTextMatrix` 未設定のまま描画していたため、iOS CoreText の日本語フォントカスケード時に前景色が黒 `(0, 0, 0, 1)` になり、ゼロ初期化バッファ上が全ゼロ（空白）になっていた。
+    2. `CTLineGetImageBounds(line, nullptr)` に `NULL` コンテキストを渡していたため、CoreText が `CGRectNull` を返し単一グリフが空白扱いになる可能性があった。
+  - **修正内容**:
+    - `CoreTextRasterizer.mm` を純 CoreFoundation（`CFStringCreateWithCharacters` + `CFAttributedStringCreate`）へ刷新し、`kCTFontAttributeName` と明示的な不透明白 `kCTForegroundColorAttributeName`（`CGColorCreate`）を設定。
+    - `RasterizeText` / `RasterizeGlyph` の両方を `DeviceRGB` + `kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big`（32bpp RGBA）コンテキストで描画し、`CTLineGetImageBounds` には実 1×1 スクラッチコンテキストを渡すよう修正。`CGContextSetTextMatrix(Identity)`・`kCGTextFill`・`CGContextSetRGBFillColor(1,1,1,1)` を明示し、`max(A, R, G, B)` をカバレッジとして抽出。
+- **Shift-JIS（CP932）・GDI/USER32・診断ログの堅牢化**:
+  - `cp932.cpp`: 未定義の有効 DBCS 2バイトペア遭遇時に後続バイトを巻き込まないよう 2バイトとも消費して `U+FFFD` を返すよう修正。
+  - `gdi32.cpp` / `user32.cpp`: `ReadGuestText` / `DrawText` / `TabbedTextOut` で `count > strlen` 時の埋め込み NUL 終端以降を切り詰め。`ReadDibHeaderExtras` の `BI_BITFIELDS` マスク読み取りを `V4`/`V5` ヘッダでも常に `pbmi + 40` に修正。
+  - 未実装だった GDI/USER32 補助 API（`GetDeviceCaps`, `GetTextFaceA/W`, `GetCharWidth(32)A/W`, `GetCharABCWidthsA/W`, `Set/GetMapMode`, `user32.dll!TabbedTextOutA/W`）を追加。
+  - 非空白テキスト描画の最初の最大 10 回に限り `[GDI][TEXT] #N api=... pos=... color=... bkMode=... dib=... nonZeroPx=...` を出力する軽量診断ログを追加。
+
+### Added
+- **回帰防止テスト拡張**:
+  - `HeadlessRenderBackend` に `TextureUpdateCount()` を追加。
+  - `gdi_text_test.c` / `aetherwin_gdi_text` に `th07.exe` 実条件（`1024×65 16bpp top-down`, `height=28`, `"ＭＳ ゴシック"`, NUL パディング `count=64` の CP932 `"霊夢「まったく、春だっていうのに」"`）での `ppvBits` 非ゼロ書き込み検証、`GetDeviceCaps(LOGPIXELSY)==96`、および同一 D3D8 `A4R4G4B4` テクスチャへの 3 回 `LockRect`/`UnlockRect` 再アップロード（最終シアン画素 `(0,255,255,255)`）検証、`nonZeroPx > 0` 診断ログ検証を追加（`ctest` **15/15 PASS**）。
+
 ## [v0.4.11] - 2026-12-22
 
 ### Fixed

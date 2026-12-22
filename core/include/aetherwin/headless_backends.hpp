@@ -59,6 +59,7 @@ public:
     bool GetFramebufferPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
     bool GetHistoryFramebufferPixel(size_t frame_index, uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
     bool GetPersistentPixel(uint32_t x, uint32_t y, uint8_t out_rgba[4]) const;
+    uint32_t TextureUpdateCount(TextureHandle handle) const;
     void ResetStats();
 
 private:
@@ -85,6 +86,7 @@ private:
     std::vector<D3DStretchRectCommand> stretch_rect_commands_;
     std::vector<D3DDrawCommand> draw_commands_;
     std::unordered_map<TextureHandle, HeadlessTexture> textures_;
+    std::unordered_map<TextureHandle, uint32_t> texture_update_counts_;
 };
 
 class HeadlessAudioBackend : public IAudioBackend {

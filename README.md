@@ -124,7 +124,7 @@ powershell -ExecutionPolicy Bypass -File tests\build_fixtures.ps1
 - `perf_opt_test_x86.exe`（`RingBumpAllocator`・連続2D描画バッチング＆状態キャッシュキー・`MemoryManager::TranslateGuestPtr` 直接アクセス・125 フレーム実行での `[PERF]` 統計出力・ゼロアロケーション HLE 履歴ダンプ検証）
 - `th12_perf_test_x86.exe`（`d3dx9_40.dll` 17関数・`user32.dll` 7関数・`kernel32.dll` 17関数の全 41 IAT 実装と `__stdcall` スタック整合、D3D9 `SetRenderTarget`/`GetRenderTarget` ピンポン・`StretchRect` マルチパス描画・`X8R8G8B8` 不透明アルファ・`EvictManagedResources`/`GetRasterStatus`、PNG/BMP デコード＆ColorKey 検証、free-list ヒープ結合・`FreeCom` 再利用、125 フレーム D3D9 テクスチャ/VB/DirectSound/Heap 生成・解放リーク検証＆拡張 `[PERF]` 出力）
 - `persistent_bb_test_x86.exe`（フレーム 1 `Clear(TARGET|ZBUFFER)` で HUD＋プレイ領域描画 → フレーム 2 `Clear(ZBUFFER)` のみでプレイ領域＆ダーティ矩形更新時の永続バックバッファ HUD 保持検証）
-- `gdi_text_test_x86.exe`（CP932 `"霊夢「まったく、春だっていうのに」"` の 24bpp トップダウン `TextOutA`・32bpp ボトムアップ `OPAQUE` `DrawTextA`・16bpp `ExtTextOutA`・`GetGlyphOutlineA` [DBCS `'霊'` `GGO_GRAY8_BITMAP` / `'A'` `GGO_BITMAP`]・`GetTextExtentPoint32A`・`GetTextMetricsA` 検証）
+- `gdi_text_test_x86.exe`（CP932 `"霊夢「まったく、春だっていうのに」"` の 24bpp トップダウン `TextOutA`・32bpp ボトムアップ `OPAQUE` `DrawTextA`・16bpp `ExtTextOutA`・`1024×65 16bpp top-down` / `height=28` / NUL パディング `count=64` `TextOutA`・D3D8 `A4R4G4B4` 3回 `LockRect`/`UnlockRect` 再アップロード・`GetGlyphOutlineA`・`GetTextExtentPoint32A`・`GetTextMetricsA`・`GetDeviceCaps` 検証）
 
 ### 2. コア & テストランナーのビルド・実行
 

@@ -45,10 +45,12 @@ void HeadlessRenderBackend::UpdateTexture(TextureHandle handle, const uint8_t* r
     if (rgba && byte_count > 0) {
         std::memcpy(it->second.rgba.data(), rgba, byte_count);
     }
+    ++texture_update_counts_[handle];
 }
 
 void HeadlessRenderBackend::DestroyTexture(TextureHandle handle) {
     textures_.erase(handle);
+    texture_update_counts_.erase(handle);
 }
 
 void HeadlessRenderBackend::BeginFrame(uint32_t clear_flags, uint32_t clear_argb, float clear_z) {
@@ -209,6 +211,11 @@ bool HeadlessRenderBackend::GetPersistentPixel(uint32_t x, uint32_t y, uint8_t o
     return true;
 }
 
+uint32_t HeadlessRenderBackend::TextureUpdateCount(TextureHandle handle) const {
+    auto it = texture_update_counts_.find(handle);
+    return (it != texture_update_counts_.end()) ? it->second : 0;
+}
+
 void HeadlessRenderBackend::ResetStats() {
     fb_present_count_ = 0;
     present_count_ = 0;
@@ -228,6 +235,7 @@ void HeadlessRenderBackend::ResetStats() {
     set_rt_commands_.clear();
     stretch_rect_commands_.clear();
     draw_commands_.clear();
+    texture_update_counts_.clear();
 }
 
 bool HeadlessAudioBackend::Init(uint32_t sample_rate, uint16_t channels) {

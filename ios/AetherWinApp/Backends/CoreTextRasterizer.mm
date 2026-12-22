@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace aetherwin {
 
@@ -70,14 +71,73 @@ std::string MakeFontCacheKey(const FontDesc& font) {
            (IsMinchoRequest(font.face_name_utf8) ? "M" : "G");
 }
 
-CTLineRef CreateLineForString(NSString *str, CTFontRef font) {
-    if (!str || !font) return nullptr;
-    NSDictionary *attrs = @{
-        (__bridge id)kCTFontAttributeName: (__bridge id)font,
-        (__bridge id)kCTForegroundColorFromContextAttributeName: @YES,
+CGColorSpaceRef CreateRgbColorSpace() {
+    return CGColorSpaceCreateDeviceRGB();
+}
+
+CGColorRef CreateWhiteColor(CGColorSpaceRef rgb_cs) {
+    const CGFloat comps[4] = {1.0, 1.0, 1.0, 1.0};
+    return CGColorCreate(rgb_cs, comps);
+}
+
+CTLineRef CreateLineForUtf16(std::u16string_view text, CTFontRef font, CGColorRef white_color) {
+    if (text.empty() || !font || !white_color) return nullptr;
+    CFStringRef cf_str = CFStringCreateWithCharacters(
+        kCFAllocatorDefault,
+        reinterpret_cast<const UniChar*>(text.data()),
+        static_cast<CFIndex>(text.size()));
+    if (!cf_str) return nullptr;
+
+    const CFStringRef keys[2] = {
+        kCTFontAttributeName,
+        kCTForegroundColorAttributeName,
     };
-    NSAttributedString *astr = [[NSAttributedString alloc] initWithString:str attributes:attrs];
-    return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)astr);
+    const void* values[2] = {
+        font,
+        white_color,
+    };
+    CFDictionaryRef attrs = CFDictionaryCreate(
+        kCFAllocatorDefault,
+        reinterpret_cast<const void**>(const_cast<CFStringRef*>(keys)),
+        values,
+        2,
+        &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CTLineRef line = nullptr;
+    if (attrs) {
+        CFAttributedStringRef astr = CFAttributedStringCreate(kCFAllocatorDefault, cf_str, attrs);
+        if (astr) {
+            line = CTLineCreateWithAttributedString(astr);
+            CFRelease(astr);
+        }
+        CFRelease(attrs);
+    }
+    CFRelease(cf_str);
+    return line;
+}
+
+CGRect MeasureLineImageBounds(CTLineRef line, CGColorSpaceRef rgb_cs) {
+    if (!line || !rgb_cs) return CGRectNull;
+    uint8_t scratch[4] = {0, 0, 0, 0};
+    CGContextRef measure_cg = CGBitmapContextCreate(
+        scratch, 1, 1, 8, 4, rgb_cs,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!measure_cg) return CGRectNull;
+    CGContextSetTextMatrix(measure_cg, CGAffineTransformIdentity);
+    CGRect bounds = CTLineGetImageBounds(line, measure_cg);
+    CGContextRelease(measure_cg);
+    return bounds;
+}
+
+void ExtractRgbaCoverageToAlpha(const uint8_t* rgba, size_t pixel_count, std::vector<uint8_t>& out_alpha) {
+    out_alpha.resize(pixel_count);
+    for (size_t i = 0; i < pixel_count; ++i) {
+        const uint8_t r = rgba[i * 4 + 0];
+        const uint8_t g = rgba[i * 4 + 1];
+        const uint8_t b = rgba[i * 4 + 2];
+        const uint8_t a = rgba[i * 4 + 3];
+        out_alpha[i] = std::max(std::max(a, r), std::max(g, b));
+    }
 }
 
 bool IsWhitespaceChar(char16_t ch) noexcept {
@@ -179,14 +239,16 @@ void CoreTextRasterizer::MeasureText(const FontDesc& font, std::u16string_view t
         out_height = (font.height > 0) ? std::max<int32_t>(font.height, ascent + descent) : (ascent + descent);
 
         if (!text.empty()) {
-            NSString *str = [NSString stringWithCharacters:reinterpret_cast<const unichar*>(text.data())
-                                                    length:text.size()];
-            CTLineRef line = CreateLineForString(str, ct_font);
+            CGColorSpaceRef rgb_cs = CreateRgbColorSpace();
+            CGColorRef white = rgb_cs ? CreateWhiteColor(rgb_cs) : nullptr;
+            CTLineRef line = CreateLineForUtf16(text, ct_font, white);
             if (line) {
                 double typ_w = CTLineGetTypographicBounds(line, nullptr, nullptr, nullptr);
                 out_width = std::max<int32_t>(0, static_cast<int32_t>(std::ceil(typ_w)));
                 CFRelease(line);
             }
+            if (white) CGColorRelease(white);
+            if (rgb_cs) CGColorSpaceRelease(rgb_cs);
         }
         CFRelease(ct_font);
     }
@@ -200,17 +262,19 @@ RasterizedText CoreTextRasterizer::RasterizeText(const FontDesc& font, std::u16s
         CTFontRef ct_font = AcquireFont(font);
         if (!ct_font) return out;
 
-        NSString *str = [NSString stringWithCharacters:reinterpret_cast<const unichar*>(text.data())
-                                                length:text.size()];
-        CTLineRef line = CreateLineForString(str, ct_font);
+        CGColorSpaceRef rgb_cs = CreateRgbColorSpace();
+        CGColorRef white = rgb_cs ? CreateWhiteColor(rgb_cs) : nullptr;
+        CTLineRef line = CreateLineForUtf16(text, ct_font, white);
         if (!line) {
+            if (white) CGColorRelease(white);
+            if (rgb_cs) CGColorSpaceRelease(rgb_cs);
             CFRelease(ct_font);
             return out;
         }
 
         CGFloat f_asc = 0.0, f_desc = 0.0, f_lead = 0.0;
         double typ_w = CTLineGetTypographicBounds(line, &f_asc, &f_desc, &f_lead);
-        CGRect img_bounds = CTLineGetImageBounds(line, nullptr);
+        CGRect img_bounds = MeasureLineImageBounds(line, rgb_cs);
 
         int32_t ascent = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(std::max(f_asc, CTFontGetAscent(ct_font)))));
         int32_t descent = std::max<int32_t>(1, static_cast<int32_t>(std::ceil(std::max(f_desc, CTFontGetDescent(ct_font)))));
@@ -221,7 +285,7 @@ RasterizedText CoreTextRasterizer::RasterizeText(const FontDesc& font, std::u16s
             max_x = std::max<int32_t>(max_x, static_cast<int32_t>(std::ceil(CGRectGetMaxX(img_bounds))));
         }
 
-        int32_t w = std::clamp<int32_t>(max_x - min_x + 1, 1, 4096);
+        int32_t w = std::clamp<int32_t>(max_x - min_x + 2, 1, 4096);
         int32_t h = std::clamp<int32_t>(ascent + descent, 1, 512);
         if (font.height > 0 && font.height > h && font.height <= 512) {
             h = font.height;
@@ -232,22 +296,25 @@ RasterizedText CoreTextRasterizer::RasterizeText(const FontDesc& font, std::u16s
         out.ascent = ascent;
         out.descent = std::max<int32_t>(1, h - ascent);
         out.advance_x = std::max<int32_t>(0, static_cast<int32_t>(std::lround(typ_w)));
-        out.alpha.assign(static_cast<size_t>(w) * static_cast<size_t>(h), 0);
 
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
-        CGContextRef cg = CGBitmapContextCreate(out.alpha.data(),
-                                                static_cast<size_t>(w),
-                                                static_cast<size_t>(h),
-                                                8,
-                                                static_cast<size_t>(w),
-                                                cs,
-                                                kCGImageAlphaNone);
+        const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::vector<uint8_t> rgba(pixel_count * 4, 0);
+        CGContextRef cg = CGBitmapContextCreate(
+            rgba.data(),
+            static_cast<size_t>(w),
+            static_cast<size_t>(h),
+            8,
+            static_cast<size_t>(w) * 4,
+            rgb_cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
         if (cg) {
+            CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
+            CGContextSetTextDrawingMode(cg, kCGTextFill);
+            CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
             CGContextSetAllowsAntialiasing(cg, true);
             CGContextSetShouldAntialias(cg, true);
             CGContextSetShouldSmoothFonts(cg, false);
             CGContextSetAllowsFontSubpixelPositioning(cg, true);
-            CGContextSetGrayFillColor(cg, 1.0, 1.0);
             CGFloat baseline_y = static_cast<CGFloat>(h - ascent);
             CGContextSetTextPosition(cg, static_cast<CGFloat>(-min_x), baseline_y);
             CTLineDraw(line, cg);
@@ -261,9 +328,14 @@ RasterizedText CoreTextRasterizer::RasterizeText(const FontDesc& font, std::u16s
                 CGContextFillRect(cg, CGRectMake(static_cast<CGFloat>(-min_x), sy, typ_w, 1.0));
             }
             CGContextRelease(cg);
+            ExtractRgbaCoverageToAlpha(rgba.data(), pixel_count, out.alpha);
+        } else {
+            out.alpha.assign(pixel_count, 0);
         }
-        if (cs) CGColorSpaceRelease(cs);
+
         CFRelease(line);
+        if (white) CGColorRelease(white);
+        if (rgb_cs) CGColorSpaceRelease(rgb_cs);
         CFRelease(ct_font);
     }
     return out;
@@ -280,17 +352,22 @@ RasterizedGlyph CoreTextRasterizer::RasterizeGlyph(const FontDesc& font, char16_
             return out;
         }
 
+        CGColorSpaceRef rgb_cs = CreateRgbColorSpace();
+        CGColorRef white = rgb_cs ? CreateWhiteColor(rgb_cs) : nullptr;
         unichar uch = static_cast<unichar>(ch);
-        NSString *str = [NSString stringWithCharacters:&uch length:1];
-        CTFontRef glyph_font = CTFontCreateForString(base_font, (__bridge CFStringRef)str, CFRangeMake(0, 1));
+        CFStringRef cf_ch = CFStringCreateWithCharacters(kCFAllocatorDefault, &uch, 1);
+        CTFontRef glyph_font = cf_ch ? CTFontCreateForString(base_font, cf_ch, CFRangeMake(0, 1)) : nullptr;
+        if (cf_ch) CFRelease(cf_ch);
         if (!glyph_font) {
             CFRetain(base_font);
             glyph_font = base_font;
         }
 
-        CTLineRef line = CreateLineForString(str, glyph_font);
+        CTLineRef line = CreateLineForUtf16(std::u16string_view(&ch, 1), glyph_font, white);
         if (!line) {
             CFRelease(glyph_font);
+            if (white) CGColorRelease(white);
+            if (rgb_cs) CGColorSpaceRelease(rgb_cs);
             CFRelease(base_font);
             out.blackbox_x = 1;
             out.blackbox_y = 1;
@@ -302,7 +379,7 @@ RasterizedGlyph CoreTextRasterizer::RasterizeGlyph(const FontDesc& font, char16_
         out.cell_inc_x = static_cast<int32_t>(std::lround(typ_w));
         out.cell_inc_y = 0;
 
-        CGRect img_bounds = CTLineGetImageBounds(line, nullptr);
+        CGRect img_bounds = MeasureLineImageBounds(line, rgb_cs);
         if (IsWhitespaceChar(ch) || CGRectIsEmpty(img_bounds) || CGRectIsNull(img_bounds)) {
             out.blackbox_x = 1;
             out.blackbox_y = 1;
@@ -311,6 +388,8 @@ RasterizedGlyph CoreTextRasterizer::RasterizeGlyph(const FontDesc& font, char16_
             out.alpha.assign(1, 0);
             CFRelease(line);
             CFRelease(glyph_font);
+            if (white) CGColorRelease(white);
+            if (rgb_cs) CGColorSpaceRelease(rgb_cs);
             CFRelease(base_font);
             return out;
         }
@@ -320,34 +399,42 @@ RasterizedGlyph CoreTextRasterizer::RasterizeGlyph(const FontDesc& font, char16_
         int32_t min_y = static_cast<int32_t>(std::floor(CGRectGetMinY(img_bounds)));
         int32_t max_y = static_cast<int32_t>(std::ceil(CGRectGetMaxY(img_bounds)));
 
-        int32_t bbx = std::clamp<int32_t>(max_x - min_x, 1, 512);
-        int32_t bby = std::clamp<int32_t>(max_y - min_y, 1, 512);
+        int32_t bbx = std::clamp<int32_t>(max_x - min_x + 1, 1, 512);
+        int32_t bby = std::clamp<int32_t>(max_y - min_y + 1, 1, 512);
         out.blackbox_x = static_cast<uint32_t>(bbx);
         out.blackbox_y = static_cast<uint32_t>(bby);
         out.origin_x = min_x;
         out.origin_y = max_y;
-        out.alpha.assign(static_cast<size_t>(bbx) * static_cast<size_t>(bby), 0);
 
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
-        CGContextRef cg = CGBitmapContextCreate(out.alpha.data(),
-                                                static_cast<size_t>(bbx),
-                                                static_cast<size_t>(bby),
-                                                8,
-                                                static_cast<size_t>(bbx),
-                                                cs,
-                                                kCGImageAlphaNone);
+        const size_t pixel_count = static_cast<size_t>(bbx) * static_cast<size_t>(bby);
+        std::vector<uint8_t> rgba(pixel_count * 4, 0);
+        CGContextRef cg = CGBitmapContextCreate(
+            rgba.data(),
+            static_cast<size_t>(bbx),
+            static_cast<size_t>(bby),
+            8,
+            static_cast<size_t>(bbx) * 4,
+            rgb_cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
         if (cg) {
+            CGContextSetTextMatrix(cg, CGAffineTransformIdentity);
+            CGContextSetTextDrawingMode(cg, kCGTextFill);
+            CGContextSetRGBFillColor(cg, 1.0, 1.0, 1.0, 1.0);
             CGContextSetAllowsAntialiasing(cg, true);
             CGContextSetShouldAntialias(cg, true);
             CGContextSetShouldSmoothFonts(cg, false);
-            CGContextSetGrayFillColor(cg, 1.0, 1.0);
             CGContextSetTextPosition(cg, static_cast<CGFloat>(-min_x), static_cast<CGFloat>(-min_y));
             CTLineDraw(line, cg);
             CGContextRelease(cg);
+            ExtractRgbaCoverageToAlpha(rgba.data(), pixel_count, out.alpha);
+        } else {
+            out.alpha.assign(pixel_count, 0);
         }
-        if (cs) CGColorSpaceRelease(cs);
+
         CFRelease(line);
         CFRelease(glyph_font);
+        if (white) CGColorRelease(white);
+        if (rgb_cs) CGColorSpaceRelease(rgb_cs);
         CFRelease(base_font);
     }
     return out;

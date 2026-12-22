@@ -65,6 +65,7 @@ struct GdiState {
     uint64_t stock_black_brush = 0;
     uint64_t stock_null_brush = 0;
     uint64_t stock_default_font = 0;
+    uint32_t non_ws_text_log_count = 0;
     std::unique_ptr<SoftwareTextRasterizer> fallback_rasterizer;
 };
 
@@ -76,6 +77,9 @@ void GdiFillRectOnBitmap(Emulator& emu, const GdiBitmap& bmp,
                          uint32_t color_bgr);
 int32_t GdiDrawTextUtf16(Emulator& emu, uint64_t hdc_handle,
                          std::u16string_view text, uint64_t rect_ptr, uint32_t format);
+int32_t GdiTextOutUtf16(Emulator& emu, uint64_t hdc_handle, int32_t x, int32_t y,
+                        std::u16string_view text, const char* api_name,
+                        int32_t* out_width = nullptr, int32_t* out_height = nullptr);
 void RegisterGdi32(Emulator& emu);
 
 }  // namespace hle

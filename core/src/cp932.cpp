@@ -48,9 +48,10 @@ std::u16string Cp932ToUtf16(std::string_view cp932) {
         uint8_t b = static_cast<uint8_t>(cp932[i]);
         if (IsCp932LeadByte(b) && (i + 1) < cp932.size()) {
             uint8_t trail = static_cast<uint8_t>(cp932[i + 1]);
-            uint16_t code = static_cast<uint16_t>((b << 8) | trail);
-            uint16_t u = LookupDbcs(code);
-            if (u != 0xFFFD) {
+            const bool valid_trail = (trail >= 0x40 && trail <= 0x7E) || (trail >= 0x80 && trail <= 0xFC);
+            if (valid_trail) {
+                uint16_t code = static_cast<uint16_t>((b << 8) | trail);
+                uint16_t u = LookupDbcs(code);
                 out.push_back(static_cast<char16_t>(u));
                 ++i;
                 continue;
