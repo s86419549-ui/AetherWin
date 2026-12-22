@@ -15,8 +15,8 @@ targets:
       path: AetherWinApp/Info.plist
       properties:
         CFBundleDisplayName: AetherWin
-        CFBundleShortVersionString: "0.4.10"
-        CFBundleVersion: "14"
+        CFBundleShortVersionString: "0.4.11"
+        CFBundleVersion: "15"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         GCSupportsControllerUserInteraction: true
@@ -51,5 +51,7 @@ targets:
       - sdk: Metal.framework
       - sdk: MetalKit.framework
       - sdk: AVFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
       - sdk: GameController.framework
       - sdk: CoreHaptics.framework

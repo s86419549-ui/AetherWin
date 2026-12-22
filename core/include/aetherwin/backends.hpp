@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace aetherwin {
@@ -224,6 +226,58 @@ public:
     virtual uint32_t GetGamepadCount() = 0;
     virtual bool GetGamepadState(uint32_t index, GamepadState& out) = 0;
     virtual void SetVibration(uint32_t index, float left_motor, float right_motor) = 0;
+};
+
+struct FontDesc {
+    int32_t height = 16;   // >0 cell height, <0 em height, 0 default
+    int32_t width = 0;     // 0 = default aspect
+    int32_t weight = 400;  // 400 = FW_NORMAL, 700 = FW_BOLD
+    bool italic = false;
+    bool underline = false;
+    bool strikeout = false;
+    uint8_t charset = 128;  // SHIFTJIS_CHARSET
+    std::string face_name_utf8;
+};
+
+struct FontMetricsInfo {
+    int32_t height = 16;
+    int32_t ascent = 13;
+    int32_t descent = 3;
+    int32_t internal_leading = 0;
+    int32_t external_leading = 0;
+    int32_t ave_char_width = 8;
+    int32_t max_char_width = 16;
+};
+
+struct RasterizedText {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    int32_t ascent = 0;
+    int32_t descent = 0;
+    int32_t advance_x = 0;
+    std::vector<uint8_t> alpha;  // top-down 8-bit coverage [0..255], stride = width
+};
+
+struct RasterizedGlyph {
+    uint32_t blackbox_x = 0;
+    uint32_t blackbox_y = 0;
+    int32_t origin_x = 0;   // gmptGlyphOrigin.x (relative to pen X)
+    int32_t origin_y = 0;   // gmptGlyphOrigin.y (top of blackbox above baseline)
+    int32_t cell_inc_x = 0;
+    int32_t cell_inc_y = 0;
+    std::vector<uint8_t> alpha;  // top-down 8-bit coverage [0..255], stride = blackbox_x
+};
+
+class ITextRasterizer {
+public:
+    virtual ~ITextRasterizer() = default;
+
+    virtual const char* Name() const noexcept { return "Custom"; }
+    virtual FontMetricsInfo GetFontMetrics(const FontDesc& font) = 0;
+    virtual void MeasureText(const FontDesc& font, std::u16string_view text,
+                             int32_t& out_width, int32_t& out_height) = 0;
+    virtual RasterizedText RasterizeText(const FontDesc& font, std::u16string_view text) = 0;
+    virtual RasterizedGlyph RasterizeGlyph(const FontDesc& font, char16_t ch) = 0;
 };
 
 }  // namespace aetherwin

@@ -2,6 +2,7 @@
 
 #import "../Utilities/IOSJITAllocator.h"
 #import "../Backends/AVAudioBackend.h"
+#import "../Backends/CoreTextRasterizer.h"
 #import "../Backends/IOSInputBackend.h"
 #import "../Backends/MetalRenderBackend.h"
 
@@ -198,6 +199,7 @@ void AetherWinExceptionHandler(NSException *exception) {
     std::unique_ptr<aetherwin::Emulator> _emu;
     std::unique_ptr<aetherwin::MetalRenderBackend> _renderBackend;
     std::unique_ptr<aetherwin::AVAudioBackend> _audioBackend;
+    std::unique_ptr<aetherwin::CoreTextRasterizer> _textRasterizer;
     std::unique_ptr<aetherwin::IOSInputBackend> _inputBackend;
     std::thread _emuThread;
     std::atomic<bool> _running;
@@ -215,8 +217,10 @@ void AetherWinExceptionHandler(NSException *exception) {
         _emu = std::make_unique<aetherwin::Emulator>();
         _renderBackend = std::make_unique<aetherwin::MetalRenderBackend>();
         _audioBackend = std::make_unique<aetherwin::AVAudioBackend>();
+        _textRasterizer = std::make_unique<aetherwin::CoreTextRasterizer>();
         _inputBackend = std::make_unique<aetherwin::IOSInputBackend>();
         _emu->SetBackends(_renderBackend.get(), _audioBackend.get(), _inputBackend.get());
+        _emu->SetTextRasterizer(_textRasterizer.get());
         _running.store(false);
         _paused.store(false);
         _fps.store(0.0);

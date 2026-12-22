@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.11] - 2026-12-22
+
+### Fixed
+- **東方妖々夢 (`th07.exe`) ボス戦前会話ウィンドウの日本語セリフ非表示問題の根本修正（GDI/USER32 動的テキスト描画 & iOS CoreText パイプライン実装）**:
+  - **根本原因**: `gdi32.cpp` の `TextOutA` が no-op スタブで、`CreateFontA` が高さ以外の属性（幅・太さ・斜体・文字セット・フォント名）を破棄し、`CreateFontIndirectA/W` / `SetBkColor` / `ExtTextOutA/W` / `GetGlyphOutlineA/W` / `GetTextExtentPoint32A/W` / `GetTextMetricsA/W` が未実装だった。また `user32.cpp` の `DrawTextA/W` も `DT_CALCRECT` 近似のみで `CreateDIBSection` バッファへピクセルを描画していなかったため、会話ウィンドウのテキストテクスチャが全ゼロ（空白）になっていた。
+  - **プラットフォーム分離テキスト描画インターフェース (`core/`)**:
+    - `backends.hpp` に `FontDesc` / `FontMetricsInfo` / `RasterizedText` / `RasterizedGlyph` / `ITextRasterizer` を追加し、`Emulator::SetTextRasterizer()` を接続。
+    - 外部依存ゼロの純 C++20 フォールバック `SoftwareTextRasterizer`（ASCII 8×8 ビットマップ拡大・全角/半角幅・日本語記号/決定論的ストローク・太字/斜体/下線/取消線）を実装し、Windows ヘッドレス環境でも実ピクセル書き戻し・メトリクス検証を実現。
+  - **GDI32 / USER32 完全実装 (`core/src/hle/gdi32.cpp`, `user32.cpp`)**:
+    - `CreateFontA/W`, `CreateFontIndirectA/W`（CP932/UTF-16 フォント名・全属性保持）、`GetStockObject`（ストックフォント）、`GetObjectA/W`（`BITMAP`/`LOGFONT`）、`Set/GetTextColor`, `Set/GetBkColor`, `Set/GetBkMode`, `Set/GetTextAlign`, `TextOutA/W`, `ExtTextOutA/W`（`ETO_OPAQUE`/`ETO_CLIPPED`/`lpDx`）, `DrawTextA/W`（複数行・配置・`DT_CALCRECT`・実描画）, `GetTextExtentPoint(32)A/W`, `GetTextMetricsA/W`（56B/60B 厳密レイアウト）, `GetGlyphOutlineA/W`（Shift-JIS DBCS 対応、`GGO_METRICS`/`GGO_BITMAP`/`GGO_GRAY2/4/8_BITMAP`）, `PatBlt`, `Set/GetPixel`, `Get/SetDIBits`, `BitBlt`（サブ矩形・向き・bpp 変換・ROP 対応）を実装。
+    - 32bpp / 24bpp / 16bpp（`X1R5G5B5`/`BI_BITFIELDS`）/ 8bpp / 1bpp DIB、トップダウン（負 `biHeight`）/ボトムアップ（正 `biHeight`）、4 バイトアラインストライド、ゲストメモリ直接書き戻し（`TranslateGuestPtrWritable`）、32bpp アルファ合成（`ALPHATEST` で描画文字が消えない保証）、および `GdiBitmap` RAII ヒープ解放に対応。
+    - 初回実描画時に `[GDI][TEXT]` 診断ログを 1 回のみ出力。
+  - **iOS ネイティブ `CoreTextRasterizer` (`ios/AetherWinApp/Backends/CoreTextRasterizer.*`)**:
+    - CoreText / CoreGraphics を用いて Shift-JIS → UTF-16 デコード済みの日本語文字列・単一グリフを 8bit グレースケール `CGBitmapContext` へアンチエイリアス描画。
+    - `ＭＳ ゴシック`/`MS Gothic` 等を `HiraginoSans-W3/W6`（フォールバック `HiraKakuProN-W3` / 日本語システム UI フォント）、`ＭＳ 明朝`/Serif 系を `HiraMinProN-W3/W6` へマッピングし、`CTFontCreateForString` で文字単位フォールバック・`CTFontRef` LRU キャッシュ（最大 64 件）を実装。`project.yml` に `CoreGraphics.framework` / `CoreText.framework` を追加し、`AetherWinBridge.mm` へ接続。
+
+### Added
+- **日本語 GDI テキスト描画回帰テスト追加**:
+  - `tests/fixtures/gdi_text_test.c` および `aetherwin_gdi_text` スイートを追加し、CP932 `"霊夢「まったく、春だっていうのに」"` の 24bpp トップダウン `TextOutA`、32bpp ボトムアップ `OPAQUE` `DrawTextA`（`DT_CALCRECT` + `alpha==0xFF`）、16bpp `ExtTextOutA`、`GetGlyphOutlineA`（`'霊'` `0x97EC` `GGO_GRAY8_BITMAP` / `'A'` `GGO_BITMAP` / `GGO_METRICS`）、`GetTextExtentPoint32A`、`GetTextMetricsA`、`[GDI][TEXT]` ログ出力を検証（`ctest` **15/15 PASS**）。
+
 ## [v0.4.10] - 2026-12-22
 
 ### Fixed

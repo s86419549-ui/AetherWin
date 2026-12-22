@@ -85,6 +85,7 @@ public:
     ~Emulator();
 
     void SetBackends(IRenderBackend* render, IAudioBackend* audio, IInputBackend* input);
+    void SetTextRasterizer(ITextRasterizer* rasterizer) noexcept { text_rasterizer_ = rasterizer; }
     void SetLogCallback(LogCallback cb);
     void SetConsoleOutputCallback(ConsoleOutputCallback cb);
     void SetRuntimeStatsCallback(RuntimeStatsCallback cb);
@@ -152,6 +153,7 @@ public:
     IRenderBackend* RenderBackend() const noexcept { return render_backend_; }
     IAudioBackend* AudioBackend() const noexcept { return audio_backend_; }
     IInputBackend* InputBackend() const noexcept { return input_backend_; }
+    ITextRasterizer* TextRasterizer() const noexcept { return text_rasterizer_; }
 
     const std::string& CommandLineUtf8() const noexcept { return config_.command_line; }
     bool IsDeterministicClock() const noexcept { return config_.deterministic_clock; }
@@ -200,6 +202,7 @@ private:
     IRenderBackend* render_backend_ = nullptr;
     IAudioBackend* audio_backend_ = nullptr;
     IInputBackend* input_backend_ = nullptr;
+    ITextRasterizer* text_rasterizer_ = nullptr;
 
     LogCallback log_cb_;
     ConsoleOutputCallback console_cb_;

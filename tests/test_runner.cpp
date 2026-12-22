@@ -1630,6 +1630,42 @@ void RunSuitePersistentBb() {
               std::to_string(dirty_px[2]) + "," + std::to_string(dirty_px[3]) + ")");
 }
 
+void RunSuiteGdiText() {
+    std::cout << "[Suite GdiText]\n";
+    const std::string exe_path = std::string(AETHERWIN_FIXTURES_BIN_DIR) + "/gdi_text_test_x86.exe";
+
+    aetherwin::HeadlessRenderBackend render;
+    aetherwin::HeadlessAudioBackend audio;
+    aetherwin::HeadlessInputBackend input;
+    aetherwin::Emulator emu;
+    emu.SetBackends(&render, &audio, &input);
+    aetherwin::EmulatorConfig cfg;
+    cfg.deterministic_clock = true;
+    emu.Configure(cfg);
+
+    std::string console_out;
+    bool saw_gdi_text_log = false;
+    emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
+    emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
+        if (msg.find("[GDI][TEXT]") != std::string::npos) {
+            saw_gdi_text_log = true;
+            std::cout << "  " << msg << "\n";
+        }
+        if (lvl == aetherwin::LogLevel::Error) {
+            std::cerr << "  [gdi_text] " << msg << "\n";
+        }
+    });
+
+    std::string load_err;
+    Check(emu.LoadExecutable(exe_path, load_err), "gdi_text LoadExecutable (" + load_err + ")");
+    Check(emu.RunToExit(500000), "gdi_text RunToExit");
+    Check(!emu.HasFaulted() && emu.HasExited() && emu.ExitCode() == 0,
+          "gdi_text ExitCode == 0 (got " + std::to_string(emu.ExitCode()) + ")");
+    Check(console_out.find("GDI_TEXT_OK") != std::string::npos,
+          "gdi_text guest OK (" + console_out + ")");
+    Check(saw_gdi_text_log, "gdi_text emitted one-time [GDI][TEXT] diagnostic log");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1681,6 +1717,9 @@ int main(int argc, char** argv) {
     }
     if (suite == "persistent_bb" || suite == "all") {
         RunSuitePersistentBb();
+    }
+    if (suite == "gdi_text" || suite == "all") {
+        RunSuiteGdiText();
     }
 
     return g_failed ? 1 : 0;

@@ -116,4 +116,10 @@ if (Test-Path "$fixturesDir\persistent_bb_test.c") {
     Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\persistent_bb_test_x86.exe`" /Fo:`"$OutDir\persistent_bb_test_x86.obj`" `"$fixturesDir\persistent_bb_test.c`" kernel32.lib"
 }
 
+# GDI Shift-JIS dynamic text rendering + GetGlyphOutlineA test x86 (/MT)
+if (Test-Path "$fixturesDir\gdi_text_test.c") {
+    Write-Output "Building gdi_text_test_x86.exe..."
+    Build-WithArch "x64_x86" "cl /nologo /O2 /MT /W3 /D_CRT_SECURE_NO_WARNINGS /wd4996 /Fe:`"$OutDir\gdi_text_test_x86.exe`" /Fo:`"$OutDir\gdi_text_test_x86.obj`" `"$fixturesDir\gdi_text_test.c`" kernel32.lib user32.lib gdi32.lib"
+}
+
 Write-Output "Fixture build complete in $OutDir"

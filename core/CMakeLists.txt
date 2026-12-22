@@ -12,6 +12,7 @@ set(AETHERWIN_CORE_SOURCES
     src/pe_loader.cpp
     src/vfs.cpp
     src/image_decoder.cpp
+    src/software_text_rasterizer.cpp
     src/headless_backends.cpp
     src/emulator.cpp
     src/hle/dispatcher.cpp

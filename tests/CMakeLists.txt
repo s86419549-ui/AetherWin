@@ -34,3 +34,4 @@ add_test(NAME aetherwin_d3d8_tex_audio COMMAND test_runner --suite d3d8_tex_audi
 add_test(NAME aetherwin_perf_opt COMMAND test_runner --suite perf_opt)
 add_test(NAME aetherwin_th12_perf COMMAND test_runner --suite th12_perf)
 add_test(NAME aetherwin_persistent_bb COMMAND test_runner --suite persistent_bb)
+add_test(NAME aetherwin_gdi_text COMMAND test_runner --suite gdi_text)

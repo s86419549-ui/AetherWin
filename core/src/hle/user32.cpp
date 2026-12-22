@@ -791,22 +791,8 @@ void RegisterUser32(Emulator& emu) {
 
         if (dc->selected_bitmap != 0) {
             auto bmp = ctx.GetEmulator().Handles().Get<GdiBitmap>(dc->selected_bitmap, HandleKind::Bitmap);
-            if (bmp && bmp->guest_bits_addr && bmp->bpp == 32) {
-                uint32_t r = brush->color_bgr & 0xFF;
-                uint32_t g = (brush->color_bgr >> 8) & 0xFF;
-                uint32_t b = (brush->color_bgr >> 16) & 0xFF;
-                uint32_t bgra = (r << 16) | (g << 8) | b;
-                uint32_t abs_h = static_cast<uint32_t>(std::abs(bmp->height));
-                int32_t x0 = std::max<int32_t>(0, left);
-                int32_t y0 = std::max<int32_t>(0, top);
-                int32_t x1 = std::min<int32_t>(static_cast<int32_t>(bmp->width), right);
-                int32_t y1 = std::min<int32_t>(static_cast<int32_t>(abs_h), bottom);
-                for (int32_t y = y0; y < y1; ++y) {
-                    uint32_t sy = (bmp->height > 0) ? (abs_h - 1 - static_cast<uint32_t>(y)) : static_cast<uint32_t>(y);
-                    for (int32_t x = x0; x < x1; ++x) {
-                        ctx.Memory().WriteU32(bmp->guest_bits_addr + static_cast<uint64_t>(sy) * bmp->pitch + static_cast<uint64_t>(x) * 4, bgra);
-                    }
-                }
+            if (bmp) {
+                GdiFillRectOnBitmap(ctx.GetEmulator(), *bmp, left, top, right, bottom, brush->color_bgr);
             }
         }
         return 1;
@@ -933,28 +919,40 @@ void RegisterUser32(Emulator& emu) {
     d.Register("user32.dll", "SetForegroundWindow", CallingConv::Stdcall, 1, [](HleContext&) -> uint64_t { return 1; });
 
     auto draw_text_common = [](HleContext& ctx, bool wide) -> uint64_t {
+        uint64_t hdc = ctx.Arg(0);
         uint64_t text_ptr = ctx.Arg(1);
         int32_t count = ctx.ArgI32(2);
         uint64_t rect_ptr = ctx.Arg(3);
         uint32_t format = static_cast<uint32_t>(ctx.Arg(4));
-        size_t len = 0;
-        if (text_ptr) {
-            if (count >= 0) {
-                len = static_cast<size_t>(count);
-            } else if (wide) {
-                len = ctx.Memory().ReadWString(text_ptr, 4096).size();
+        std::u16string u16;
+        if (text_ptr && count != 0) {
+            if (wide) {
+                if (count < 0) {
+                    u16 = ctx.Memory().ReadWString(text_ptr, 4096);
+                } else {
+                    size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
+                    std::vector<uint8_t> raw(n * 2);
+                    ctx.Memory().ReadBytes(text_ptr, raw.data(), raw.size());
+                    u16.reserve(n);
+                    for (size_t i = 0; i < n; ++i) {
+                        uint16_t ch = static_cast<uint16_t>(raw[i * 2]) |
+                                      (static_cast<uint16_t>(raw[i * 2 + 1]) << 8);
+                        u16.push_back(static_cast<char16_t>(ch));
+                    }
+                }
             } else {
-                len = ctx.Memory().ReadCString(text_ptr, 4096).size();
+                std::string bytes;
+                if (count < 0) {
+                    bytes = ctx.Memory().ReadCString(text_ptr, 4096);
+                } else {
+                    size_t n = std::min<size_t>(static_cast<size_t>(count), 4096);
+                    bytes.resize(n);
+                    ctx.Memory().ReadBytes(text_ptr, bytes.data(), n);
+                }
+                u16 = Cp932ToUtf16(bytes);
             }
         }
-        constexpr int32_t kLineHeight = 16;
-        if ((format & 0x00000400U) != 0 && rect_ptr) {  // DT_CALCRECT
-            int32_t left = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 0));
-            int32_t top = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 4));
-            ctx.Memory().WriteU32(rect_ptr + 8, static_cast<uint32_t>(left + static_cast<int32_t>(len) * 8));
-            ctx.Memory().WriteU32(rect_ptr + 12, static_cast<uint32_t>(top + kLineHeight));
-        }
-        return static_cast<uint64_t>(kLineHeight);
+        return static_cast<uint64_t>(GdiDrawTextUtf16(ctx.GetEmulator(), hdc, u16, rect_ptr, format));
     };
     d.Register("user32.dll", "DrawTextA", CallingConv::Stdcall, 5, [draw_text_common](HleContext& ctx) -> uint64_t {
         return draw_text_common(ctx, false);
