@@ -295,7 +295,7 @@ void BlendTextCoverage(const GdiBitmap& bmp, uint8_t* row, uint32_t x,
                        uint8_t fg_r, uint8_t fg_g, uint8_t fg_b, uint8_t cov) noexcept {
     if (cov == 0) return;
     if (cov == 255) {
-        WriteDibPixelRgba(bmp, row, x, fg_r, fg_g, fg_b, 255);
+        WriteDibPixelRgba(bmp, row, x, fg_r, fg_g, fg_b, 0);
         return;
     }
     uint8_t dr = 0, dg = 0, db = 0, da = 255;
@@ -304,15 +304,13 @@ void BlendTextCoverage(const GdiBitmap& bmp, uint8_t* row, uint32_t x,
     uint8_t out_r = static_cast<uint8_t>((static_cast<uint32_t>(fg_r) * cov + static_cast<uint32_t>(dr) * inv + 127U) / 255U);
     uint8_t out_g = static_cast<uint8_t>((static_cast<uint32_t>(fg_g) * cov + static_cast<uint32_t>(dg) * inv + 127U) / 255U);
     uint8_t out_b = static_cast<uint8_t>((static_cast<uint32_t>(fg_b) * cov + static_cast<uint32_t>(db) * inv + 127U) / 255U);
-    uint8_t out_a = (bmp.bpp == 32)
-                        ? static_cast<uint8_t>(std::min<uint32_t>(255U, da + ((255U - da) * cov + 127U) / 255U))
-                        : 255;
+    uint8_t out_a = static_cast<uint8_t>((static_cast<uint32_t>(da) * inv + 127U) / 255U);
     WriteDibPixelRgba(bmp, row, x, out_r, out_g, out_b, out_a);
 }
 
 void FillRectOnMappedDib(const GdiBitmap& bmp, DibBufferAccess& buf,
                          int32_t left, int32_t top, int32_t right, int32_t bottom,
-                         uint32_t color_bgr, uint8_t alpha = 255) noexcept {
+                         uint32_t color_bgr, uint8_t alpha = 0) noexcept {
     int32_t x0 = std::max<int32_t>(0, left);
     int32_t y0 = std::max<int32_t>(0, top);
     int32_t x1 = std::min<int32_t>(static_cast<int32_t>(bmp.width), right);
@@ -350,12 +348,17 @@ bool IsWhitespaceOnly(std::u16string_view text) noexcept {
 void LogFirstTextDraw(Emulator& emu, ITextRasterizer& rast, const FontDesc& font,
                       const GdiBitmap& bmp, std::u16string_view text) {
     std::string preview = Utf16ToUtf8(text.substr(0, std::min<size_t>(text.size(), 24)));
+    char masks[64];
+    std::snprintf(masks, sizeof(masks), "0x%X/0x%X/0x%X/0x%X",
+                  bmp.r_mask, bmp.g_mask, bmp.b_mask, bmp.a_mask);
     std::ostringstream oss;
     oss << "[GDI][TEXT] First text draw rasterizer=" << rast.Name()
         << " face=\"" << (font.face_name_utf8.empty() ? "default" : font.face_name_utf8) << "\""
         << " height=" << font.height
         << " dib=" << bmp.width << "x" << std::abs(bmp.height)
         << " " << bmp.bpp << "bpp " << (bmp.height > 0 ? "bottom-up" : "top-down")
+        << " comp=" << bmp.compression
+        << " masks=" << masks
         << " text=\"" << preview << "\"";
     emu.LogOnceOrCount(LogLevel::Info, "GDI:TextDraw", oss.str());
 }
@@ -377,8 +380,14 @@ void LogNonWhitespaceTextDraw(Emulator& emu, const char* api_name, int32_t x, in
         << " color=" << hex_col
         << " bkMode=" << dc.bk_mode
         << " dib=" << bmp.width << "x" << std::abs(bmp.height)
-        << "(" << bmp.bpp << "bpp," << (bmp.height > 0 ? "bottom-up" : "top-down") << ")"
-        << " nonZeroPx=" << non_zero_px
+        << "(" << bmp.bpp << "bpp," << (bmp.height > 0 ? "bottom-up" : "top-down") << ")";
+    if (st->non_ws_text_log_count == 1) {
+        char masks[64];
+        std::snprintf(masks, sizeof(masks), "0x%X/0x%X/0x%X/0x%X",
+                      bmp.r_mask, bmp.g_mask, bmp.b_mask, bmp.a_mask);
+        oss << " comp=" << bmp.compression << " masks=" << masks;
+    }
+    oss << " nonZeroPx=" << non_zero_px
         << " rasterizer=" << rast.Name()
         << " face=\"" << (font.face_name_utf8.empty() ? "default" : font.face_name_utf8) << "\""
         << " h=" << font.height
@@ -407,7 +416,7 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
     int32_t bounds_b = static_cast<int32_t>(buf.abs_height);
 
     if (has_clip_rect && (eto_options & kEtoOpaque) != 0) {
-        FillRectOnMappedDib(*bmp, buf, clip_l, clip_t, clip_r, clip_b, dc.bk_color, 255);
+        FillRectOnMappedDib(*bmp, buf, clip_l, clip_t, clip_r, clip_b, dc.bk_color, 0);
     }
     if (has_clip_rect && (eto_options & kEtoClipped) != 0) {
         bounds_l = std::max(bounds_l, clip_l);
@@ -447,7 +456,7 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
             FillRectOnMappedDib(*bmp, buf,
                                 std::max(bounds_l, origin_x), std::max(bounds_t, origin_y),
                                 std::min(bounds_r, origin_x + total_adv), std::min(bounds_b, origin_y + fm.height),
-                                dc.bk_color, 255);
+                                dc.bk_color, 0);
         }
 
         int32_t pen_x = origin_x;
@@ -490,7 +499,7 @@ void RenderTextAtToDc(Emulator& emu, const GdiDC& dc, int32_t x, int32_t y,
         FillRectOnMappedDib(*bmp, buf,
                             std::max(bounds_l, origin_x), std::max(bounds_t, origin_y),
                             std::min(bounds_r, origin_x + box_w), std::min(bounds_b, origin_y + box_h),
-                            dc.bk_color, 255);
+                            dc.bk_color, 0);
     }
 
     for (uint32_t ry = 0; ry < rt.height; ++ry) {
@@ -568,7 +577,7 @@ void ReadDibHeaderExtras(MemoryManager& mem, uint64_t pbmi, uint32_t bi_size, Gd
     uint32_t clr_used = mem.ReadU32(pbmi + 32);
     uint64_t extra_addr = pbmi + (bi_size >= 40 ? bi_size : 40);
 
-    if (bmp.compression == kBiBitfields && bmp.bpp == 16) {
+    if (bmp.compression == kBiBitfields && (bmp.bpp == 16 || bmp.bpp == 32)) {
         // Channel masks sit at offset +40 in BITMAPINFOHEADER, V4, and V5 headers.
         const uint64_t mask_addr = pbmi + 40;
         bmp.r_mask = mem.ReadU32(mask_addr + 0);
@@ -577,7 +586,7 @@ void ReadDibHeaderExtras(MemoryManager& mem, uint64_t pbmi, uint32_t bi_size, Gd
         if (bi_size >= 56) {
             bmp.a_mask = mem.ReadU32(mask_addr + 12);
         }
-        if (bmp.r_mask == 0 && bmp.g_mask == 0 && bmp.b_mask == 0) {
+        if (bmp.bpp == 16 && bmp.r_mask == 0 && bmp.g_mask == 0 && bmp.b_mask == 0) {
             bmp.r_mask = 0x7C00U;
             bmp.g_mask = 0x03E0U;
             bmp.b_mask = 0x001FU;
@@ -965,10 +974,17 @@ std::shared_ptr<GdiState> GetOrCreateGdiState(Emulator& emu) {
         def_font->desc.height = 16;
         def_font->desc.weight = 400;
         def_font->desc.charset = 128;
+        auto def_bmp = std::make_shared<GdiBitmap>();
+        def_bmp->width = 1;
+        def_bmp->height = -1;
+        def_bmp->bpp = 1;
+        def_bmp->pitch = 4;
+        def_bmp->fallback_pixels.assign(4, 0);
         st->stock_white_brush = emu.Handles().Allocate(HandleKind::Brush, white);
         st->stock_black_brush = emu.Handles().Allocate(HandleKind::Brush, black);
         st->stock_null_brush = emu.Handles().Allocate(HandleKind::Brush, null_b);
         st->stock_default_font = emu.Handles().Allocate(HandleKind::Font, def_font);
+        st->stock_default_bitmap = emu.Handles().Allocate(HandleKind::Bitmap, def_bmp);
         st->fallback_rasterizer = std::make_unique<SoftwareTextRasterizer>();
         emu.SetStateObject("gdi32", st);
     }
@@ -988,7 +1004,7 @@ void GdiFillRectOnBitmap(Emulator& emu, const GdiBitmap& bmp,
                          uint32_t color_bgr) {
     DibBufferAccess buf;
     if (!MapDibBuffer(emu, bmp, buf, true)) return;
-    FillRectOnMappedDib(bmp, buf, left, top, right, bottom, color_bgr, 255);
+    FillRectOnMappedDib(bmp, buf, left, top, right, bottom, color_bgr, 0);
     FlushDibBuffer(emu, buf);
 }
 
@@ -1104,8 +1120,12 @@ void RegisterGdi32(Emulator& emu) {
     auto& d = emu.Dispatcher();
 
     d.Register("gdi32.dll", "CreateCompatibleDC", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
+        auto st = GetOrCreateGdiState(ctx.GetEmulator());
         auto dc = std::make_shared<GdiDC>();
         dc->is_memory_dc = true;
+        dc->selected_bitmap = st->stock_default_bitmap;
+        dc->selected_brush = st->stock_white_brush;
+        dc->selected_font = st->stock_default_font;
         if (auto src_dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC)) {
             dc->width = src_dc->width;
             dc->height = src_dc->height;
@@ -1121,18 +1141,19 @@ void RegisterGdi32(Emulator& emu) {
         auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
         uint64_t obj = ctx.Arg(1);
         if (!dc) return 0;
+        auto st = GetOrCreateGdiState(ctx.GetEmulator());
         if (ctx.GetEmulator().Handles().Get<GdiBitmap>(obj, HandleKind::Bitmap)) {
-            uint64_t prev = dc->selected_bitmap;
+            uint64_t prev = dc->selected_bitmap ? dc->selected_bitmap : st->stock_default_bitmap;
             dc->selected_bitmap = obj;
             return prev;
         }
         if (ctx.GetEmulator().Handles().Get<GdiBrush>(obj, HandleKind::Brush)) {
-            uint64_t prev = dc->selected_brush;
+            uint64_t prev = dc->selected_brush ? dc->selected_brush : st->stock_white_brush;
             dc->selected_brush = obj;
             return prev;
         }
         if (ctx.GetEmulator().Handles().Get<GdiFont>(obj, HandleKind::Font)) {
-            uint64_t prev = dc->selected_font;
+            uint64_t prev = dc->selected_font ? dc->selected_font : st->stock_default_font;
             dc->selected_font = obj;
             return prev;
         }
@@ -1140,7 +1161,14 @@ void RegisterGdi32(Emulator& emu) {
     });
 
     d.Register("gdi32.dll", "DeleteObject", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
-        return ctx.GetEmulator().Handles().Close(ctx.Arg(0)) ? 1 : 0;
+        uint64_t hobj = ctx.Arg(0);
+        auto st = GetOrCreateGdiState(ctx.GetEmulator());
+        if (hobj == st->stock_white_brush || hobj == st->stock_black_brush ||
+            hobj == st->stock_null_brush || hobj == st->stock_default_font ||
+            hobj == st->stock_default_bitmap) {
+            return 1;
+        }
+        return ctx.GetEmulator().Handles().Close(hobj) ? 1 : 0;
     });
 
     d.Register("gdi32.dll", "GetStockObject", CallingConv::Stdcall, 1, [](HleContext& ctx) -> uint64_t {
@@ -1268,6 +1296,9 @@ void RegisterGdi32(Emulator& emu) {
             if (x_dst == 0 && y_dst == 0 && x_src == 0 && y_src == 0 &&
                 dst_bmp->bpp == src_bmp->bpp && dst_bmp->height == src_bmp->height &&
                 dst_bmp->width == src_bmp->width && dst_bmp->pitch == src_bmp->pitch &&
+                dst_bmp->compression == src_bmp->compression &&
+                dst_bmp->r_mask == src_bmp->r_mask && dst_bmp->g_mask == src_bmp->g_mask &&
+                dst_bmp->b_mask == src_bmp->b_mask && dst_bmp->a_mask == src_bmp->a_mask &&
                 cx == static_cast<int32_t>(src_bmp->width) && cy == static_cast<int32_t>(sbuf.abs_height) &&
                 rop == kRopSrcCopy) {
                 std::memcpy(dbuf.ptr, sbuf.ptr, std::min(dbuf.total_bytes, sbuf.total_bytes));
@@ -1337,7 +1368,7 @@ void RegisterGdi32(Emulator& emu) {
             return 0xFFFFFFFFU;
         }
         uint8_t* row = buf.RowPtr(static_cast<uint32_t>(y), bmp->pitch);
-        WriteDibPixelRgba(*bmp, row, static_cast<uint32_t>(x), ColorRefR(color), ColorRefG(color), ColorRefB(color), 255);
+        WriteDibPixelRgba(*bmp, row, static_cast<uint32_t>(x), ColorRefR(color), ColorRefG(color), ColorRefB(color), 0);
         FlushDibBuffer(ctx.GetEmulator(), buf);
         return color & 0x00FFFFFFU;
     });
@@ -1447,7 +1478,12 @@ void RegisterGdi32(Emulator& emu) {
             uint32_t sy = start + i;
             const uint8_t* sp = sbuf.RowPtr(sy, bmp->pitch);
             uint8_t* dp = dbuf.RowPtr(sy, dst.pitch);
-            if (bmp->bpp == dst.bpp && bmp->width == dst.width && bmp->pitch == dst.pitch) {
+            const bool same_format =
+                bmp->bpp == dst.bpp && bmp->width == dst.width && bmp->pitch == dst.pitch &&
+                bmp->compression == dst.compression &&
+                bmp->r_mask == dst.r_mask && bmp->g_mask == dst.g_mask &&
+                bmp->b_mask == dst.b_mask && bmp->a_mask == dst.a_mask;
+            if (same_format) {
                 std::memcpy(dp, sp, bmp->pitch);
             } else {
                 for (uint32_t x = 0; x < copy_w; ++x) {

@@ -67,12 +67,14 @@ int main(void) {
         HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, (void**)&bits, NULL, 0);
         if (!dib || !bits) return 2;
         HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
+        if (!old_bmp) return 40;
 
         HFONT font = CreateFontA(16, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                                  SHIFTJIS_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                  DEFAULT_QUALITY, DEFAULT_PITCH, sjis_gothic);
         if (!font) return 3;
         HGDIOBJ old_font = SelectObject(mem_dc, font);
+        if (!old_font) return 41;
 
         SetBkMode(mem_dc, TRANSPARENT);
         SetTextColor(mem_dc, RGB(255, 255, 255));
@@ -109,7 +111,7 @@ int main(void) {
         }
     }
 
-    /* Test 2: 32bpp bottom-up + OPAQUE + DrawTextA (DT_CALCRECT + draw + alpha == 0xFF) */
+    /* Test 2: 32bpp bottom-up + OPAQUE + DrawTextA (DT_CALCRECT + draw + alpha == 0x00 Win32 GDI alpha-clearing) */
     {
         BITMAPINFO bmi;
         memset(&bmi, 0, sizeof(bmi));
@@ -152,7 +154,7 @@ int main(void) {
             int mem_y = 47 - y;
             for (int x = 10; x < 180; ++x) {
                 BYTE* p = bits + mem_y * pitch + x * 4; /* B, G, R, A */
-                if (p[3] != 0xFF) ++bad_alpha;
+                if (p[3] != 0x00) ++bad_alpha;
                 if (p[2] > 180 && p[1] > 140) ++fg_hits;
                 if (p[0] == 64 && p[1] == 32 && p[2] == 16) ++bg_hits;
             }
@@ -387,6 +389,143 @@ int main(void) {
         ((WORD*)((BYTE*)lr.pBits + 4 * lr.Pitch))[4] = 0xF0FFU;
         ((WORD*)((BYTE*)lr.pBits + 10 * lr.Pitch))[20] = 0xFFFFU;
         ((PFN_TexUnlockRect8)tex->lpVtbl[17])(tex, 0);
+
+        /* Test 8: Touhou InvertAlpha 1024x65 16bpp BITMAPV4HEADER A4R4G4B4 + D3D8 upload + GetDIBits mask conversion + FillRect sys brush + SetPixel alpha clearing */
+        {
+            BITMAPV4HEADER v4;
+            memset(&v4, 0, sizeof(v4));
+            v4.bV4Size = sizeof(BITMAPV4HEADER);
+            v4.bV4Width = 1024;
+            v4.bV4Height = -65; /* top-down */
+            v4.bV4Planes = 1;
+            v4.bV4BitCount = 16;
+            v4.bV4V4Compression = BI_BITFIELDS;
+            v4.bV4RedMask = 0x0F00U;
+            v4.bV4GreenMask = 0x00F0U;
+            v4.bV4BlueMask = 0x000FU;
+            v4.bV4AlphaMask = 0xF000U;
+
+            BYTE* inv_bits = NULL;
+            HBITMAP inv_dib = CreateDIBSection(mem_dc, (BITMAPINFO*)&v4, DIB_RGB_COLORS, (void**)&inv_bits, NULL, 0);
+            if (!inv_dib || !inv_bits) return 42;
+            HGDIOBJ prev_inv_bmp = SelectObject(mem_dc, inv_dib);
+            if (!prev_inv_bmp) return 43;
+
+            WORD* inv_px = (WORD*)inv_bits;
+            for (int i = 0; i < 1024 * 65; ++i) {
+                inv_px[i] = 0xF000U; /* Pre-fill alpha = 0xF, RGB = 0 */
+            }
+
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, RGB(0, 0, 0));
+            TextOutA(mem_dc, 14, 6, sjis_dialogue, (int)strlen(sjis_dialogue));
+            TextOutA(mem_dc, 18, 6, sjis_dialogue, (int)strlen(sjis_dialogue));
+            TextOutA(mem_dc, 14, 10, sjis_dialogue, (int)strlen(sjis_dialogue));
+            TextOutA(mem_dc, 18, 10, sjis_dialogue, (int)strlen(sjis_dialogue));
+
+            SetTextColor(mem_dc, RGB(224, 240, 255));
+            TextOutA(mem_dc, 16, 8, sjis_dialogue, (int)strlen(sjis_dialogue));
+
+            /* Touhou InvertAlpha pass */
+            for (int i = 0; i < 1024 * 65; ++i) {
+                inv_px[i] ^= 0xF000U;
+            }
+
+            int margin_bad = 0;
+            for (int y = 52; y < 65; ++y) {
+                WORD* row = inv_px + y * 1024;
+                for (int x = 0; x < 1024; ++x) {
+                    if ((row[x] & 0xF000U) != 0) ++margin_bad;
+                }
+            }
+
+            int outline_px = 0;
+            int fg_px = 0;
+            for (int y = 4; y < 44; ++y) {
+                WORD* row = inv_px + y * 1024;
+                for (int x = 10; x < 600; ++x) {
+                    WORD px = row[x];
+                    WORD a4 = (px >> 12) & 0xFU;
+                    WORD r4 = (px >> 8) & 0xFU;
+                    WORD g4 = (px >> 4) & 0xFU;
+                    WORD b4 = px & 0xFU;
+                    if (a4 > 0 && r4 == 0 && g4 == 0 && b4 == 0) ++outline_px;
+                    if (a4 > 0 && r4 >= 12 && g4 >= 12 && b4 >= 12) ++fg_px;
+                }
+            }
+            if (margin_bad != 0 || outline_px < 50 || fg_px < 50) {
+                printf("FAIL_T8_INVERT marginBad=%d outline=%d fg=%d\n", margin_bad, outline_px, fg_px);
+                return 44;
+            }
+
+            /* Upload top-left 512x64 into a D3D8 A4R4G4B4 texture (kept alive for host check) */
+            FakeComObj* inv_tex = NULL;
+            if (((PFN_CreateTexture8)dev->lpVtbl[20])(dev, 512, 64, 1, 0, 26 /* D3DFMT_A4R4G4B4 */, 1, (void**)&inv_tex) != 0 || !inv_tex) {
+                return 45;
+            }
+            D3DLOCKED_RECT_MIN inv_lr;
+            if (((PFN_TexLockRect8)inv_tex->lpVtbl[16])(inv_tex, 0, &inv_lr, NULL, 0) != 0) return 46;
+            for (int y = 0; y < 64; ++y) {
+                memcpy((BYTE*)inv_lr.pBits + y * inv_lr.Pitch, inv_px + y * 1024, 512 * sizeof(WORD));
+            }
+            ((PFN_TexUnlockRect8)inv_tex->lpVtbl[17])(inv_tex, 0);
+
+            /* Verify GetDIBits converts A4R4G4B4 BI_BITFIELDS -> X1R5G5B5 BI_RGB instead of blind memcpy */
+            inv_px[0] = 0x0F00U; /* pure red in A4R4G4B4 */
+            BITMAPINFO out_bmi;
+            memset(&out_bmi, 0, sizeof(out_bmi));
+            out_bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            out_bmi.bmiHeader.biWidth = 1024;
+            out_bmi.bmiHeader.biHeight = -1; /* single top-down scanline */
+            out_bmi.bmiHeader.biPlanes = 1;
+            out_bmi.bmiHeader.biBitCount = 16;
+            out_bmi.bmiHeader.biCompression = BI_RGB; /* X1R5G5B5 */
+            WORD out_line[1024];
+            memset(out_line, 0, sizeof(out_line));
+            if (GetDIBits(mem_dc, inv_dib, 0, 1, out_line, &out_bmi, DIB_RGB_COLORS) != 1) {
+                printf("FAIL_T8_GETDIBITS_RET\n");
+                return 47;
+            }
+            if (out_line[0] != 0x7C00U) {
+                printf("FAIL_T8_GETDIBITS_MASK got=0x%04X expected=0x7C00\n", (unsigned)out_line[0]);
+                return 48;
+            }
+
+            /* Verify FillRect with Win32 system color brush and SetPixel clear alpha to 0 */
+            BITMAPINFO bmi32;
+            memset(&bmi32, 0, sizeof(bmi32));
+            bmi32.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi32.bmiHeader.biWidth = 16;
+            bmi32.bmiHeader.biHeight = -16; /* top-down */
+            bmi32.bmiHeader.biPlanes = 1;
+            bmi32.bmiHeader.biBitCount = 32;
+            bmi32.bmiHeader.biCompression = BI_RGB;
+            BYTE* bits32 = NULL;
+            HBITMAP dib32 = CreateDIBSection(mem_dc, &bmi32, DIB_RGB_COLORS, (void**)&bits32, NULL, 0);
+            if (!dib32 || !bits32) return 49;
+            SelectObject(mem_dc, dib32);
+            DWORD* p32 = (DWORD*)bits32;
+            for (int i = 0; i < 16 * 16; ++i) p32[i] = 0xFF112233U;
+            RECT rc_fill = {2, 2, 8, 8};
+            if (!FillRect(mem_dc, &rc_fill, (HBRUSH)(COLOR_WINDOW + 1))) {
+                printf("FAIL_T8_FILLRECT_SYSBRUSH\n");
+                return 50;
+            }
+            if (p32[4 * 16 + 4] != 0x00FFFFFFU || (p32[12 * 16 + 12] & 0xFF000000U) != 0xFF000000U) {
+                printf("FAIL_T8_FILLRECT_ALPHA inside=0x%08lX outside=0x%08lX\n",
+                       (unsigned long)p32[4 * 16 + 4], (unsigned long)p32[12 * 16 + 12]);
+                return 51;
+            }
+            SetPixel(mem_dc, 0, 0, RGB(10, 20, 30));
+            if (p32[0] != 0x000A141EU) {
+                printf("FAIL_T8_SETPIXEL got=0x%08lX expected=0x000A141E\n", (unsigned long)p32[0]);
+                return 52;
+            }
+
+            SelectObject(mem_dc, prev_inv_bmp);
+            DeleteObject(dib32);
+            DeleteObject(inv_dib);
+        }
 
         /* Keep texture alive so host test runner can inspect uploaded RGBA cache */
         SelectObject(mem_dc, old_font);

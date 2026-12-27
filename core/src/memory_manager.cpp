@@ -422,7 +422,7 @@ uint64_t MemoryManager::AllocateHeap(uint64_t size, bool zero_init) {
         if (addr + aligned_size > heap_mapped_end_) {
             uint64_t map_start = AlignUp(heap_mapped_end_, kPageSize);
             uint64_t map_end = AlignUp(addr + aligned_size, kPageSize);
-            map_end = std::max(map_end, std::min(heap_limit_, map_start + 0x100000ULL));
+            map_end = std::max(map_end, std::min<uint64_t>(heap_limit_, map_start + 0x100000ULL));
             if (!EnsureMappedRange(map_start, map_end - map_start, UC_PROT_READ | UC_PROT_WRITE)) {
                 return 0;
             }

@@ -107,6 +107,21 @@ void UploadTextureFromBuffer(Emulator& emu, const std::shared_ptr<D3DTextureImpl
     }
     D3DDeviceState::ConvertTextureToRgba8888(tex->format, ptr, tex->pitch, tex->width, tex->height, tex->rgba_cache);
     ++tex->unlock_rect_count;
+    if (tex->format == kD3dFmtA4R4G4B4 && tex->width >= 256 && tex->unlock_rect_count <= 5) {
+        uint32_t non_zero_alpha_px = 0;
+        const size_t pixel_count = static_cast<size_t>(tex->width) * tex->height;
+        for (size_t i = 0; i < pixel_count && (i * 4 + 3) < tex->rgba_cache.size(); ++i) {
+            if (tex->rgba_cache[i * 4 + 3] != 0) {
+                ++non_zero_alpha_px;
+            }
+        }
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "[D3D][TEX] Upload id=%u %ux%u fmt=%u nonZeroAlphaPx=%u (unlock#%u)",
+                      static_cast<uint32_t>(tex->backend_handle), tex->width, tex->height,
+                      tex->format, non_zero_alpha_px, tex->unlock_rect_count);
+        emu.Log(LogLevel::Info, buf);
+    }
     if (auto* rb = emu.RenderBackend()) {
         rb->UpdateTexture(tex->backend_handle, tex->rgba_cache.data(), tex->width, tex->height);
     }

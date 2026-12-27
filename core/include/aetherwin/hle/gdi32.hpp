@@ -65,6 +65,7 @@ struct GdiState {
     uint64_t stock_black_brush = 0;
     uint64_t stock_null_brush = 0;
     uint64_t stock_default_font = 0;
+    uint64_t stock_default_bitmap = 0;
     uint32_t non_ws_text_log_count = 0;
     std::unique_ptr<SoftwareTextRasterizer> fallback_rasterizer;
 };

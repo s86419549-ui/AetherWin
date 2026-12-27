@@ -73,16 +73,24 @@ static uint32_t FloatBits(float v) {
 
 static uint16_t ReadFcw(void) {
     uint16_t cw = 0;
+#ifdef _MSC_VER
     __asm {
         fnstcw cw
     }
+#else
+    __asm__ __volatile__("fnstcw %0" : "=m"(cw));
+#endif
     return cw;
 }
 
 static void WriteFcw(uint16_t cw) {
+#ifdef _MSC_VER
     __asm {
         fldcw cw
     }
+#else
+    __asm__ __volatile__("fldcw %0" : : "m"(cw));
+#endif
 }
 
 int main(void) {

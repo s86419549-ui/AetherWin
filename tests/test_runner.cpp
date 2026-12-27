@@ -1,5 +1,6 @@
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <sstream>
@@ -1646,6 +1647,8 @@ void RunSuiteGdiText() {
     std::string console_out;
     bool saw_gdi_text_log = false;
     bool saw_nonzero_diag = false;
+    bool saw_dib_masks_diag = false;
+    bool saw_d3d_tex_upload_diag = false;
     emu.SetConsoleOutputCallback([&](const std::string& s) { console_out += s; });
     emu.SetLogCallback([&](aetherwin::LogLevel lvl, const std::string& msg) {
         if (msg.find("[GDI][TEXT]") != std::string::npos) {
@@ -1654,6 +1657,17 @@ void RunSuiteGdiText() {
             if (pos != std::string::npos) {
                 unsigned long nz = std::strtoul(msg.c_str() + pos + 10, nullptr, 10);
                 if (nz > 0) saw_nonzero_diag = true;
+            }
+            if (msg.find("comp=") != std::string::npos && msg.find("masks=") != std::string::npos) {
+                saw_dib_masks_diag = true;
+            }
+            std::cout << "  " << msg << "\n";
+        }
+        if (msg.find("[D3D][TEX] Upload") != std::string::npos && msg.find("fmt=26") != std::string::npos) {
+            auto pos = msg.find("nonZeroAlphaPx=");
+            if (pos != std::string::npos) {
+                unsigned long nz = std::strtoul(msg.c_str() + pos + 15, nullptr, 10);
+                if (nz > 0) saw_d3d_tex_upload_diag = true;
             }
             std::cout << "  " << msg << "\n";
         }
@@ -1671,10 +1685,17 @@ void RunSuiteGdiText() {
           "gdi_text guest OK (" + console_out + ")");
     Check(saw_gdi_text_log, "gdi_text emitted one-time [GDI][TEXT] diagnostic log");
     Check(saw_nonzero_diag, "gdi_text emitted non-whitespace [GDI][TEXT] log with nonZeroPx > 0");
+    Check(saw_dib_masks_diag, "gdi_text [GDI][TEXT] log includes comp= and masks=");
+    Check(saw_d3d_tex_upload_diag, "gdi_text emitted [D3D][TEX] Upload fmt=26 nonZeroAlphaPx > 0");
 
     // Verify D3D8 A4R4G4B4 dynamic texture re-upload (3 LockRect/UnlockRect cycles)
+    // and Touhou InvertAlpha 512x64 A4R4G4B4 texture upload.
     bool found_reupload_tex = false;
     bool cyan_pixel_ok = false;
+    bool found_invert_alpha_tex = false;
+    uint32_t outline_rgba_px = 0;
+    uint32_t fg_rgba_px = 0;
+    uint32_t margin_alpha_bad = 0;
     for (const auto& kv : render.Textures()) {
         uint32_t updates = render.TextureUpdateCount(kv.first);
         if (updates >= 3 && kv.second.width == 256 && kv.second.height == 64) {
@@ -1688,9 +1709,40 @@ void RunSuiteGdiText() {
                 cyan_pixel_ok = (r == 0 && g == 255 && b == 255 && a == 255);
             }
         }
+        if (kv.second.width == 512 && kv.second.height == 64 &&
+            kv.second.rgba.size() >= 512U * 64U * 4U) {
+            found_invert_alpha_tex = true;
+            for (uint32_t y = 4; y < 44; ++y) {
+                for (uint32_t x = 10; x < 512; ++x) {
+                    size_t off = (static_cast<size_t>(y) * 512U + x) * 4U;
+                    const uint8_t r = kv.second.rgba[off + 0];
+                    const uint8_t g = kv.second.rgba[off + 1];
+                    const uint8_t b = kv.second.rgba[off + 2];
+                    const uint8_t a = kv.second.rgba[off + 3];
+                    if (a > 0 && r == 0 && g == 0 && b == 0) {
+                        ++outline_rgba_px;
+                    }
+                    if (a > 0 && r >= 200 && g >= 220 && b >= 240) {
+                        ++fg_rgba_px;
+                    }
+                }
+            }
+            for (uint32_t y = 52; y < 64; ++y) {
+                for (uint32_t x = 0; x < 512; ++x) {
+                    size_t off = (static_cast<size_t>(y) * 512U + x) * 4U;
+                    if (kv.second.rgba[off + 3] != 0) {
+                        ++margin_alpha_bad;
+                    }
+                }
+            }
+        }
     }
     Check(found_reupload_tex, "gdi_text D3D8 A4R4G4B4 texture re-uploaded >= 3 times");
     Check(cyan_pixel_ok, "gdi_text 3rd LockRect/UnlockRect wrote opaque cyan (0,255,255,255) at (4,4)");
+    Check(found_invert_alpha_tex, "gdi_text found 512x64 InvertAlpha A4R4G4B4 texture");
+    Check(outline_rgba_px >= 50, "gdi_text InvertAlpha RGBA cache has opaque black outline px >= 50 (got " + std::to_string(outline_rgba_px) + ")");
+    Check(fg_rgba_px >= 50, "gdi_text InvertAlpha RGBA cache has opaque bright text px >= 50 (got " + std::to_string(fg_rgba_px) + ")");
+    Check(margin_alpha_bad == 0, "gdi_text InvertAlpha RGBA cache margin alpha all zero (bad=" + std::to_string(margin_alpha_bad) + ")");
 }
 
 }  // namespace

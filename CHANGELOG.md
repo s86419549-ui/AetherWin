@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [v0.4.13] - 2026-12-27
+
+### Fixed
+- **東方妖々夢 (`th07.exe`) GDI テキスト不可視問題の根本修正（Win32 GDI alpha クリア / `InvertAlpha` セマンティクス準拠）**:
+  - **根本原因**: `th07.exe` の `TextHelper` は `1024×65 16bpp top-down` の `BITMAPV4HEADER`（`BI_BITFIELDS`・アルファマスク付き `A4R4G4B4`）DIBSection を `0xF000`（alpha 全ビット 1）で事前塗りつぶし、`TextOutA` で黒縁取り＋前景色を描画した後に `InvertAlpha`（`pixel ^= alpha_mask`）を実行する。従来の `gdi32.cpp` は `BlendTextCoverage`・`FillRectOnMappedDib`・`RenderTextAtToDc`・`GdiFillRectOnBitmap`・`SetPixel` で alpha に `255` を書き込んでいたため、`InvertAlpha` 後に背景・文字の両方が `alpha=0` になり、D3D8 `ALPHATEST` で全画素が破棄されていた。
+  - **修正内容 (`core/src/hle/gdi32.cpp`, `gdi32.hpp`, `user32.cpp`)**:
+    - `BlendTextCoverage`: `cov == 0` は既存画素・alpha を不変で保持、`cov == 255` は alpha を `0` へクリア、部分カバレッジは RGB をブレンドしつつ alpha を `da * (255 - cov) / 255` で `0` 方向へ減衰させ、実 Win32 GDI 準拠（および `InvertAlpha` 後の滑らかなアンチエイリアス縁取り）を実現。
+    - `FillRectOnMappedDib` のデフォルト `alpha` を `0` に変更し、`RenderTextAtToDc`（`ETO_OPAQUE` / `OPAQUE` 背景塗り）・`GdiFillRectOnBitmap`（`user32!FillRect` / `PatBlt` / `BitBlt` ROP 塗り）・`SetPixel` でも alpha を `0` にクリアするよう修正。
+    - `ReadDibHeaderExtras` を 16bpp / 32bpp 両方の `BI_BITFIELDS` マスク読み取りへ拡張。
+    - `GdiState` に 1×1 ストック既定ビットマップ（`fallback_pixels`）を追加し、`CreateCompatibleDC` / `GetDC` / `BeginPaint` で既定ストックハンドルを設定。`SelectObject` が初回から非 NULL `HGDIOBJ` を返すよう修正し、`DeleteObject` はストックオブジェクトを破棄せず `1` を返すよう修正。
+    - `GetDIBits` および `BitBlt` の高速 `memcpy` 経路に `compression` および `r_mask`/`g_mask`/`b_mask`/`a_mask` 一致条件を追加し、マスク不一致時は `ReadDibPixelRgba` / `WriteDibPixelRgba` で画素変換するよう修正。
+    - `user32!FillRect` で Win32 システムカラーブラシ（`1 <= hbr <= 31`、`COLOR_xxx + 1`）を適切な `COLORREF` へ解決するよう修正。
+- **Linux GCC 13 / MinGW ビルド互換修正**:
+  - `core/src/memory_manager.cpp` の `std::min<uint64_t>` 型明示、`tests/test_runner.cpp` の `#include <cstring>` 追加、`tests/fixtures/fpu_d3d8_fix_test.c` の GCC インラインアセンブリ対応。
+
+### Added
+- **低ノイズ診断ログ**:
+  - `gdi32.cpp`: 初回 `[GDI][TEXT]` ログおよび初回非空白 `[GDI][TEXT]` `#1` ログへ `comp=<compression> masks=0xR/0xG/0xB/0xA` を追加。
+  - `d3d8.cpp`: `A4R4G4B4` (`fmt=26`) かつ `width >= 256` のテクスチャアップロード（`unlock_rect_count <= 5`）時に `[D3D][TEX] Upload id=... WxH fmt=26 nonZeroAlphaPx=... (unlock#...)` を出力。
+- **回帰防止テスト拡張 (`tests/fixtures/gdi_text_test.c`, `tests/test_runner.cpp`)**:
+  - Test 1 で初回 `SelectObject` の非 NULL 戻り値を検証。
+  - Test 2 の期待値を実 Win32 準拠の `p[3] == 0x00`（GDI alpha クリア）へ更新。
+  - Test 8 を追加し、東方 `InvertAlpha` パターン（`1024×65 16bpp top-down BITMAPV4HEADER A4R4G4B4`・`0xF000` 塗り・黒縁取り 4 回＋前景 1 回・`^= 0xF000`・D3D8 `512×64` `A4R4G4B4` 転送後の RGBA キャッシュで黒縁取り `3338px` / 前景 `2282px` / 余白 alpha 異常 `0px`）、`GetDIBits` `A4R4G4B4 -> X1R5G5B5` マスク変換（`0x0F00 -> 0x7C00`）、`FillRect(COLOR_WINDOW + 1)`、`SetPixel` の alpha クリア、および `[GDI][TEXT]` `comp=`/`masks=`・`[D3D][TEX] Upload` 診断ログを検証（Linux GCC 13 + MinGW-w64 `ctest` **15/15 PASS**）。
+
 ## [v0.4.12] - 2026-12-22
 
 ### Fixed

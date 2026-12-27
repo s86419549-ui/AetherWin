@@ -304,10 +304,13 @@ uint64_t CreateWindowExImpl(HleContext& ctx, bool is_wide) {
     uint64_t hwnd = ctx.GetEmulator().Handles().Allocate(HandleKind::Window, win);
     win->hwnd = hwnd;
 
+    auto gdi_st = GetOrCreateGdiState(ctx.GetEmulator());
     auto dc = std::make_shared<GdiDC>();
     dc->hwnd = hwnd;
     dc->width = win->width;
     dc->height = win->height;
+    dc->selected_brush = gdi_st->stock_white_brush;
+    dc->selected_font = gdi_st->stock_default_font;
     dc->is_memory_dc = false;
     win->default_dc = ctx.GetEmulator().Handles().Allocate(HandleKind::DC, dc);
 
@@ -746,8 +749,11 @@ void RegisterUser32(Emulator& emu) {
         if (auto win = ctx.GetEmulator().Handles().Get<WindowObj>(hwnd, HandleKind::Window)) {
             return win->default_dc;
         }
+        auto gdi_st = GetOrCreateGdiState(ctx.GetEmulator());
         auto dc = std::make_shared<GdiDC>();
         dc->hwnd = hwnd;
+        dc->selected_brush = gdi_st->stock_white_brush;
+        dc->selected_font = gdi_st->stock_default_font;
         dc->is_memory_dc = false;
         return ctx.GetEmulator().Handles().Allocate(HandleKind::DC, dc);
     });
@@ -763,8 +769,11 @@ void RegisterUser32(Emulator& emu) {
             w = win->width;
             h = win->height;
         } else {
+            auto gdi_st = GetOrCreateGdiState(ctx.GetEmulator());
             auto dc = std::make_shared<GdiDC>();
             dc->hwnd = hwnd;
+            dc->selected_brush = gdi_st->stock_white_brush;
+            dc->selected_font = gdi_st->stock_default_font;
             hdc = ctx.GetEmulator().Handles().Allocate(HandleKind::DC, dc);
         }
         if (lpPaint) {
@@ -781,8 +790,44 @@ void RegisterUser32(Emulator& emu) {
     d.Register("user32.dll", "FillRect", CallingConv::Stdcall, 3, [](HleContext& ctx) -> uint64_t {
         auto dc = ctx.GetEmulator().Handles().Get<GdiDC>(ctx.Arg(0), HandleKind::DC);
         uint64_t rect_ptr = ctx.Arg(1);
-        auto brush = ctx.GetEmulator().Handles().Get<GdiBrush>(ctx.Arg(2), HandleKind::Brush);
-        if (!dc || !rect_ptr || !brush) return 0;
+        uint64_t hbr = ctx.Arg(2);
+        if (!dc || !rect_ptr || hbr == 0) return 0;
+
+        uint32_t color_bgr = 0;
+        if (hbr >= 1 && hbr <= 31) {
+            const uint32_t sys_color = static_cast<uint32_t>(hbr - 1);
+            switch (sys_color) {
+                case 5:   // COLOR_WINDOW
+                case 9:   // COLOR_CAPTIONTEXT
+                case 14:  // COLOR_HIGHLIGHTTEXT
+                case 20:  // COLOR_BTNHIGHLIGHT
+                    color_bgr = 0x00FFFFFFU;
+                    break;
+                case 4:   // COLOR_MENU
+                case 15:  // COLOR_BTNFACE / COLOR_3DFACE
+                case 30:  // COLOR_MENUBAR
+                    color_bgr = 0x00C8D0D4U;
+                    break;
+                case 12:  // COLOR_APPWORKSPACE
+                case 16:  // COLOR_BTNSHADOW
+                case 17:  // COLOR_GRAYTEXT
+                    color_bgr = 0x00808080U;
+                    break;
+                case 13:  // COLOR_HIGHLIGHT
+                    color_bgr = 0x006A240AU;
+                    break;
+                case 24:  // COLOR_INFOBK
+                    color_bgr = 0x00E1FFFFU;
+                    break;
+                default:
+                    color_bgr = 0x00000000U;
+                    break;
+            }
+        } else {
+            auto brush = ctx.GetEmulator().Handles().Get<GdiBrush>(hbr, HandleKind::Brush);
+            if (!brush) return 0;
+            color_bgr = brush->color_bgr;
+        }
 
         int32_t left = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 0));
         int32_t top = static_cast<int32_t>(ctx.Memory().ReadU32(rect_ptr + 4));
@@ -792,7 +837,7 @@ void RegisterUser32(Emulator& emu) {
         if (dc->selected_bitmap != 0) {
             auto bmp = ctx.GetEmulator().Handles().Get<GdiBitmap>(dc->selected_bitmap, HandleKind::Bitmap);
             if (bmp) {
-                GdiFillRectOnBitmap(ctx.GetEmulator(), *bmp, left, top, right, bottom, brush->color_bgr);
+                GdiFillRectOnBitmap(ctx.GetEmulator(), *bmp, left, top, right, bottom, color_bgr);
             }
         }
         return 1;
